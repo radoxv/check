@@ -1,9 +1,9 @@
 # Release Checklist — `radoxv/check`
 
 1. Verify pinned V baseline (`.v-version`, `tools/v-commit`), pinned
-   dependencies in `.github/workflows/ci.yml` (`radoxv/base@v0.2.0:base`,
+   dependencies in `.github/workflows/ci.yml` (`radoxv/base@v0.2.2:base`,
    `radoxv/memory@v0.1.0:memory`, `radoxv/kernels@v0.2.0:kernels`,
-   `radoxv/tasks@v0.1.0:tasks`), that shared CI resolves a compatible `vlint`
+   `radoxv/tasks@v0.1.1:tasks`), that shared CI resolves a compatible `vlint`
    release for `vlint.toml` schema v2, and DRIFT revision (`tools/drift/revision`).
 2. Obtain owner approval on `.drift/config.toml` and all 5 contracts in
    `.drift/contracts/check-*.toml` (`drift approve`). Run `make check` and
