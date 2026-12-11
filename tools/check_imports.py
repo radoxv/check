@@ -25,8 +25,8 @@ ALLOWED_VMOD_DEPENDENCIES = {
 
 # Strict per-module allowed runtime imports (Direct Local Import DAG):
 # - Allowed external runtime dependencies ONLY:
-#   radoxv/base (v0.2.0), radoxv/memory (v0.1.0), radoxv/kernels (v0.2.0),
-#   and root radoxv/tasks (v0.1.0) — never tasks.* submodules that pull collections.
+#   radoxv/base (v0.2.2), radoxv/memory (v0.1.0), radoxv/kernels (v0.2.0),
+#   and root radoxv/tasks (v0.1.1) — never tasks.* submodules that pull collections.
 # - Zero compiled imports of collections, codec, storage, flow, query, bench,
 #   inspect, simulation, ai, drift_v, data, wire, state, geometry.
 # - Strictly acyclic 2-layer internal DAG + audited V 0.5.3 vlib only.

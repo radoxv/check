@@ -4,6 +4,8 @@ All notable changes to `radoxv/check` are documented in this file.
 
 ## [Unreleased]
 
+- Align CI dependency pins to `radoxv/base` v0.2.2 and root `radoxv/tasks` v0.1.1.
+
 ## 0.1.0 — Initial Phase-02 Core/Infra release
 
 - **Root `check`:** explicit-seed reproducible `Seed` (SplitMix64 `split`/`derive`,
