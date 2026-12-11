@@ -121,3 +121,9 @@ when.text_arg = "safe-bytes"
 then.ok = false
 then.error_code = "40112"
 then.category = "conflict"
+
+[approval]
+behavior_ref = "dr2b:16f4e905726a"
+assurance_ref = "dr2a:4175d27159be"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T12:18:17Z

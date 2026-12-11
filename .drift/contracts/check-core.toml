@@ -121,3 +121,9 @@ then.status = "vacuous_transitions"
 then.int_output = 3
 then.bool_output = true
 then.bool_secondary = true
+
+[approval]
+behavior_ref = "dr2b:492d96a1449a"
+assurance_ref = "dr2a:38e1377be79c"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T12:18:17Z

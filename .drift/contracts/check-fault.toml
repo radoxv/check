@@ -121,3 +121,9 @@ then.ok = false
 then.error_code = "40206"
 then.category = "limit_exceeded"
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:0554f2bf4370"
+assurance_ref = "dr2a:330bc66e1e8f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T12:18:17Z
