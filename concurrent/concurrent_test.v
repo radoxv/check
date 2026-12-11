@@ -1,0 +1,1246 @@
+module concurrent
+
+import base.clock
+import base.context as bctx
+import base.errors
+import check
+import kernels.random
+import sync
+import sync.stdatomic
+import time
+
+struct RegModel {}
+
+fn reg_init(_ voidptr) int {
+	return 0
+}
+
+// input: >0 means write(input), 0 means read()
+fn reg_step(s int, inp int, _ voidptr) (int, int, bool) {
+	if inp > 0 {
+		return inp, inp, true
+	}
+	return s, s, true
+}
+
+fn reg_out_eq(a int, b int, _ voidptr) bool {
+	return a == b
+}
+
+fn reg_hash_const_zero(_ int, _ voidptr) u64 {
+	return 0
+}
+
+fn reg_state_eq(a int, b int, _ voidptr) bool {
+	return a == b
+}
+
+fn reg_model_const_hash() Model[int, int, int] {
+	return Model[int, int, int]{
+		init_fn:    reg_init
+		step_fn:    reg_step
+		output_eq:  reg_out_eq
+		state_hash: reg_hash_const_zero
+		state_eq:   reg_state_eq
+	}
+}
+
+fn test_history_zero_value_and_validation() {
+	mut h := History[int, int]{}
+	assert !h.is_valid()
+	assert h.len() == 0
+	assert h.cap() == 0
+	h.reset()
+	h.destroy()
+
+	if _ := h.record_invoke(0, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	if _ := h.record_return(OpHandle{}, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	if _ := h.at(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	mut h2 := new_history[int, int](HistoryConfig{
+		max_ops:        2
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h2.destroy()
+	}
+
+	if _ := h2.record_invoke(-1, 1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_actor
+		errors.destroy_error(err)
+	}
+
+	h2.add_operation(Operation[int, int]{
+		actor_id:  0
+		invoke_ts: 10
+		return_ts: 5
+		completed: true
+		input:     1
+		output:    1
+	}) or {
+		assert errors.code_of(err) == err_invalid_interval
+		errors.destroy_error(err)
+	}
+
+	op0 := h2.record_invoke(0, 1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	h2.record_return(op0, 1) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	// Double return must fail.
+	h2.record_return(op0, 1) or {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+
+	op1 := h2.record_invoke(1, 2) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	h2.record_return(op1, 2) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	// Full history must reject atomically.
+	if _ := h2.record_invoke(0, 3) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_history_full
+		errors.destroy_error(err)
+	}
+	assert h2.len() == 2
+
+	// Foreign handle must be rejected.
+	mut other := new_history[int, int](HistoryConfig{
+		max_ops:        2
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		other.destroy()
+	}
+	other_op := other.record_invoke(0, 9) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	h2.record_return(other_op, 9) or {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+
+	// Stale handle after reset() must be rejected.
+	other.reset()
+	other.record_return(other_op, 9) or {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+}
+
+struct ReentrantClockState {
+mut:
+	hist History[int, int]
+	ts   u64
+}
+
+fn reentrant_clock_now(ud voidptr) u64 {
+	mut st := unsafe { &ReentrantClockState(ud) }
+	_ = st.hist.len()
+	st.ts += 10
+	return st.ts
+}
+
+fn test_history_reentrant_clock_no_deadlock() {
+	mut rcs := &ReentrantClockState{}
+	defer {
+		unsafe { free(rcs) }
+	}
+	clk := bctx.new_monotonic_source(reentrant_clock_now, voidptr(rcs), 1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut h := new_history[int, int](HistoryConfig{
+		max_ops:        4
+		clock:          clk
+		timestamp_mode: .clock_ns
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h.destroy()
+	}
+	rcs.hist = h
+
+	op := h.record_invoke(0, 42) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	h.record_return(op, 42) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert h.len() == 1
+	rec := h.at(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rec.invoke_ts == 10
+	assert rec.return_ts == 20
+	assert rec.completed
+}
+
+fn test_linearizability_overlapping_writes_const_hash_and_memo() {
+	mut h := new_history[int, int](HistoryConfig{
+		max_ops:        8
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h.destroy()
+	}
+	// Op 0: write(1) [1, 4]
+	// Op 1: write(2) [1, 4]
+	// Op 2: read() -> 1 [5, 6]
+	h.add_operation(Operation[int, int]{
+		actor_id:  0
+		invoke_ts: 1
+		return_ts: 4
+		completed: true
+		input:     1
+		output:    1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	h.add_operation(Operation[int, int]{
+		actor_id:  1
+		invoke_ts: 1
+		return_ts: 4
+		completed: true
+		input:     2
+		output:    2
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	h.add_operation(Operation[int, int]{
+		actor_id:  0
+		invoke_ts: 5
+		return_ts: 6
+		completed: true
+		input:     0
+		output:    1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	model := reg_model_const_hash()
+	for mode := 0; mode < 2; mode++ {
+		policy := if mode == 0 { MemoPolicy.disabled } else { MemoPolicy.exact_hash_and_eq }
+		entries := if policy == .disabled { 0 } else { 16 }
+		mut rep := check_linearizability[int, int, int](&h, model, CheckConfig{
+			max_search_steps: 1000
+			boundary_order:   .strict_before_only
+			pending_policy:   .reject_incomplete
+			memo_policy:      policy
+			max_memo_entries: entries
+		}) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert rep.status == .linearizable
+		assert rep.linearizable
+		assert rep.linearization_order.len == 3
+		assert rep.linearization_order[0] == 1
+		assert rep.linearization_order[1] == 0
+		assert rep.linearization_order[2] == 2
+		rep.destroy()
+	}
+
+	// Memo full (max_memo_entries = 1) must still be 100% sound.
+	mut rep_full := check_linearizability[int, int, int](&h, model, CheckConfig{
+		max_search_steps: 1000
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .exact_hash_and_eq
+		max_memo_entries: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_full.status == .linearizable
+	assert rep_full.linearizable
+	assert rep_full.linearization_order.len == 3
+	assert rep_full.linearization_order[0] == 1
+	assert rep_full.linearization_order[1] == 0
+	assert rep_full.linearization_order[2] == 2
+	rep_full.destroy()
+}
+
+fn test_linearizability_stale_read_and_budget_exhausted() {
+	mut h := new_history[int, int](HistoryConfig{
+		max_ops:        8
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h.destroy()
+	}
+	// Op 0: write(1) [1, 2]
+	// Op 1: read() -> 0 [3, 4] (stale read)
+	h.add_operation(Operation[int, int]{
+		actor_id:  0
+		invoke_ts: 1
+		return_ts: 2
+		completed: true
+		input:     1
+		output:    1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	h.add_operation(Operation[int, int]{
+		actor_id:  1
+		invoke_ts: 3
+		return_ts: 4
+		completed: true
+		input:     0
+		output:    0
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	model := reg_model_const_hash()
+	mut rep := check_linearizability[int, int, int](&h, model, CheckConfig{
+		max_search_steps: 100
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+		max_memo_entries: 0
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep.status == .non_linearizable
+	assert !rep.linearizable
+	assert rep.counterexample.max_prefix_len == 1
+	assert rep.counterexample.deepest_valid_prefix.len == 1
+	assert rep.counterexample.deepest_valid_prefix[0] == 0
+	assert rep.counterexample.blocking_op_ids.len == 1
+	assert rep.counterexample.blocking_op_ids[0] == 1
+	rep.destroy()
+
+	// Budget exhaustion: 1 step is not enough for 2 operations.
+	mut rep_b := check_linearizability[int, int, int](&h, model, CheckConfig{
+		max_search_steps: 1
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+		max_memo_entries: 0
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_b.status == .budget_exhausted
+	assert !rep_b.linearizable
+	rep_b.destroy()
+}
+
+fn test_linearizability_boundary_order_and_pending_and_64_ops() {
+	mut h := new_history[int, int](HistoryConfig{
+		max_ops:        4
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h.destroy()
+	}
+	// Two zero-duration completed ops at [5, 5].
+	h.add_operation(Operation[int, int]{
+		actor_id:  0
+		invoke_ts: 5
+		return_ts: 5
+		completed: true
+		input:     1
+		output:    1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	h.add_operation(Operation[int, int]{
+		actor_id:  1
+		invoke_ts: 5
+		return_ts: 5
+		completed: true
+		input:     2
+		output:    2
+	}) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	model := reg_model_const_hash()
+	mut rep_strict := check_linearizability[int, int, int](&h, model, CheckConfig{
+		max_search_steps: 100
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_strict.linearizable
+	rep_strict.destroy()
+
+	mut rep_nonstrict := check_linearizability[int, int, int](&h, model, CheckConfig{
+		max_search_steps: 100
+		boundary_order:   .non_strict_before
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_nonstrict.status == .non_linearizable
+	assert !rep_nonstrict.linearizable
+	rep_nonstrict.destroy()
+
+	// Pending operations under both policies.
+	mut hp := new_history[int, int](HistoryConfig{
+		max_ops:        4
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		hp.destroy()
+	}
+	_ = hp.record_invoke(0, 7) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	op_read := hp.record_invoke(1, 0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	hp.record_return(op_read, 7) or {
+		errors.destroy_error(err)
+		assert false
+	}
+
+	if _ := check_linearizability[int, int, int](&hp, model, CheckConfig{
+		max_search_steps: 100
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_incomplete_operation
+		errors.destroy_error(err)
+	}
+
+	mut rep_allow := check_linearizability[int, int, int](&hp, model, CheckConfig{
+		max_search_steps: 100
+		boundary_order:   .strict_before_only
+		pending_policy:   .allow_omit_or_linearize
+		memo_policy:      .disabled
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_allow.linearizable
+	assert rep_allow.linearization_order.len == 2
+	assert rep_allow.linearization_order[0] == 0
+	assert rep_allow.linearization_order[1] == 1
+	rep_allow.destroy()
+
+	// Exact 64-op history succeeds, 65-op fails with err_limit_exceeded.
+	mut h64 := new_history[int, int](HistoryConfig{
+		max_ops:        65
+		timestamp_mode: .sequence_counter
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		h64.destroy()
+	}
+	for i := 0; i < max_linearizability_ops; i++ {
+		oh := h64.record_invoke(0, i + 1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		h64.record_return(oh, i + 1) or {
+			errors.destroy_error(err)
+			assert false
+		}
+	}
+	mut rep64 := check_linearizability[int, int, int](&h64, model, CheckConfig{
+		max_search_steps: 1000
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep64.linearizable
+	assert rep64.linearization_order.len == 64
+	rep64.destroy()
+
+	oh65 := h64.record_invoke(0, 65) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	h64.record_return(oh65, 65) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if _ := check_linearizability[int, int, int](&h64, model, CheckConfig{
+		max_search_steps: 1000
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .disabled
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}
+
+struct PctBugState {
+mut:
+	phase int
+	flag  bool
+}
+
+fn pct_reset(_ check.Seed, ud voidptr) ! {
+	mut st := unsafe { &PctBugState(ud) }
+	st.phase = 0
+	st.flag = false
+}
+
+fn pct_step(actor_id int, actor_step int, _ &clock.ManualClock, ud voidptr) ActorStepResult {
+	mut st := unsafe { &PctBugState(ud) }
+	if actor_id == 0 {
+		if actor_step == 0 {
+			st.phase = 1
+			return ActorStepResult{
+				status:     .yielded
+				advance_ns: 10
+			}
+		}
+		st.phase = 2
+		return ActorStepResult{
+			status:     .completed
+			advance_ns: 10
+		}
+	}
+	// Actor 1: if it runs between actor 0's step 0 and step 1, triggers flag!
+	if st.phase == 1 {
+		st.flag = true
+	}
+	return ActorStepResult{
+		status:     .completed
+		advance_ns: 5
+	}
+}
+
+fn pct_inv(_ int, _ &clock.ManualClock, ud voidptr) bool {
+	st := unsafe { &PctBugState(ud) }
+	return !st.flag
+}
+
+fn deadlock_step(_ int, _ int, _ &clock.ManualClock, _ voidptr) ActorStepResult {
+	return ActorStepResult{
+		status:     .blocked
+		advance_ns: 0
+	}
+}
+
+fn bad_blocked_step(_ int, _ int, _ &clock.ManualClock, _ voidptr) ActorStepResult {
+	return ActorStepResult{
+		status:     .blocked
+		advance_ns: 1
+	}
+}
+
+fn overflow_step(_ int, _ int, _ &clock.ManualClock, _ voidptr) ActorStepResult {
+	return ActorStepResult{
+		status:     .completed
+		advance_ns: 2
+	}
+}
+
+fn test_schedule_pct_replay_deadlock_and_clock_overflow() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(42, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut st := PctBugState{}
+	mut exp := explore_schedules(ScheduleConfig{
+		seed:            seed
+		policy:          .pct_bug_depth
+		actor_count:     2
+		max_steps:       3
+		bug_depth:       2
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, 32, pct_reset, pct_step, pct_inv, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		exp.destroy()
+	}
+	assert exp.status == .found_violation
+	assert !exp.passed
+	assert exp.failing_report.status == .invariant_violated
+
+	// Replay the failing schedule.
+	pct_reset(seed, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	mut rep_replay := replay_schedule(&exp.failing_report.schedule, pct_step, pct_inv,
+		voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_replay.status == .invariant_violated
+	assert rep_replay.final_mono_ns == exp.failing_report.final_mono_ns
+	rep_replay.destroy()
+
+	// Truncated non-terminal schedule must fail with err_replay_divergence.
+	mut trunc := Schedule{
+		seed:            exp.failing_report.schedule.seed
+		policy:          exp.failing_report.schedule.policy
+		actor_count:     exp.failing_report.schedule.actor_count
+		max_steps:       exp.failing_report.schedule.max_steps
+		bug_depth:       exp.failing_report.schedule.bug_depth
+		initial_wall:    exp.failing_report.schedule.initial_wall
+		initial_mono_ns: exp.failing_report.schedule.initial_mono_ns
+		terminal_status: exp.failing_report.schedule.terminal_status
+		failed_actor:    exp.failing_report.schedule.failed_actor
+		failure_code:    exp.failing_report.schedule.failure_code
+		choices:         exp.failing_report.schedule.choices[..1].clone()
+	}
+	defer {
+		trunc.destroy()
+	}
+	pct_reset(seed, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if _ := replay_schedule(&trunc, pct_step, pct_inv, voidptr(&st)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// Deadlock detection + replay.
+	mut dead := run_schedule(ScheduleConfig{
+		seed:            seed
+		policy:          .round_robin
+		actor_count:     2
+		max_steps:       4
+		bug_depth:       0
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, deadlock_step, unsafe { nil }, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		dead.destroy()
+	}
+	assert dead.status == .deadlocked
+	mut dead_replay := replay_schedule(&dead.schedule, deadlock_step, unsafe { nil },
+		unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert dead_replay.status == .deadlocked
+	dead_replay.destroy()
+
+	// Blocked with advance_ns != 0 must fail with err_invalid_operation.
+	if _ := run_schedule(ScheduleConfig{
+		seed:            seed
+		policy:          .round_robin
+		actor_count:     1
+		max_steps:       2
+		bug_depth:       0
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, bad_blocked_step, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+
+	// ManualClock overflow must fail with err_invalid_operation.
+	if _ := run_schedule(ScheduleConfig{
+		seed:            seed
+		policy:          .round_robin
+		actor_count:     1
+		max_steps:       2
+		bug_depth:       0
+		initial_wall:    wall
+		initial_mono_ns: max_u64 - 1
+	}, overflow_step, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+}
+
+struct SharedMutexReg {
+mut:
+	mtx &sync.Mutex = unsafe { nil }
+	val int
+}
+
+fn stress_reg_op(mut ctx bctx.Context, worker_id int, op_index int, mut rng random.Rng, mut hist History[int, int], ud voidptr) ! {
+	ctx.check()!
+	mut reg := unsafe { &SharedMutexReg(ud) }
+	rv := rng.next_u64()!
+	do_write := (rv & u64(1)) == 0
+	if do_write {
+		wval := worker_id * 100 + op_index + 1
+		h := hist.record_invoke(worker_id, wval)!
+		reg.mtx.lock()
+		reg.val = wval
+		reg.mtx.unlock()
+		hist.record_return(h, wval)!
+	} else {
+		h := hist.record_invoke(worker_id, 0)!
+		reg.mtx.lock()
+		rval := reg.val
+		reg.mtx.unlock()
+		hist.record_return(h, rval)!
+	}
+}
+
+fn stress_err_op(mut ctx bctx.Context, worker_id int, op_index int, mut rng random.Rng, mut hist History[int, int], ud voidptr) ! {
+	if worker_id == 0 {
+		return errors.new_literal(err_stress_failed, .conflict, 'intentional worker failure')
+	}
+	return stress_reg_op(mut ctx, worker_id, op_index, mut rng, mut hist, ud)
+}
+
+struct CancelHelper {
+mut:
+	cancel_h bctx.Cancel
+}
+
+fn cancel_after_delay(raw voidptr) {
+	time.sleep(15 * time.millisecond)
+	mut ch := unsafe { &CancelHelper(raw) }
+	ch.cancel_h.cancel()
+}
+
+struct ParkedStressState {
+mut:
+	active_workers i64
+	entered        i64
+	gate_ready     &sync.Semaphore = unsafe { nil }
+	cancel_h       bctx.Cancel
+}
+
+fn stress_parked_op(mut ctx bctx.Context, _ int, _ int, mut _ random.Rng, mut _ History[int, int], ud voidptr) ! {
+	mut st := unsafe { &ParkedStressState(ud) }
+	stdatomic.add_i64(&st.active_workers, 1)
+	defer {
+		stdatomic.add_i64(&st.active_workers, -1)
+	}
+	if stdatomic.add_i64(&st.entered, 1) == 1 && st.gate_ready != unsafe { nil } {
+		st.gate_ready.post()
+	}
+	ctx.check()!
+	time.sleep(50 * time.millisecond)
+	ctx.check()!
+}
+
+fn cancel_when_worker_enters(raw voidptr) {
+	mut st := unsafe { &ParkedStressState(raw) }
+	st.gate_ready.wait()
+	st.cancel_h.cancel()
+}
+
+fn test_run_stress_linearizable_cancel_and_error() {
+	seed := check.seed_from_u64(77, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut reg := SharedMutexReg{
+		mtx: sync.new_mutex()
+	}
+	defer {
+		reg.mtx.destroy()
+		unsafe { free(reg.mtx) }
+	}
+	mut root := bctx.background()
+	mut hist := run_stress[int, int](mut root, StressConfig{
+		seed:           seed
+		worker_count:   4
+		ops_per_worker: 8
+		max_callbacks:  16
+		max_children:   16
+	}, stress_reg_op, voidptr(&reg)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		hist.destroy()
+	}
+	assert hist.len() == 32
+
+	mut rep := check_linearizability[int, int, int](&hist, reg_model_const_hash(), CheckConfig{
+		max_search_steps: 50000
+		boundary_order:   .strict_before_only
+		pending_policy:   .reject_incomplete
+		memo_policy:      .exact_hash_and_eq
+		max_memo_entries: 4096
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep.destroy()
+	}
+	assert rep.status == .linearizable
+	assert rep.linearizable
+
+	// Worker error mid-stress must join cleanly and return error without leaks.
+	if mut err_hist := run_stress[int, int](mut root, StressConfig{
+		seed:           seed
+		worker_count:   4
+		ops_per_worker: 4
+		max_callbacks:  16
+		max_children:   16
+	}, stress_err_op, voidptr(&reg)) {
+		err_hist.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_stress_failed
+		errors.destroy_error(err)
+	}
+
+	// Parent cancellation mid-stress must unblock and join cleanly with active_workers == 0.
+	mut cctx, ch := bctx.with_cancel(mut root, bctx.ContextOptions{
+		max_callbacks: 16
+		max_children:  16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut pstate := &ParkedStressState{
+		gate_ready: sync.new_semaphore()
+		cancel_h:   ch
+	}
+	defer {
+		pstate.cancel_h.close()
+		pstate.gate_ready.destroy()
+		unsafe { free(pstate.gate_ready) }
+		unsafe { free(pstate) }
+		cctx.destroy()
+	}
+	th := spawn cancel_when_worker_enters(voidptr(pstate))
+	if mut chist := run_stress[int, int](mut cctx, StressConfig{
+		seed:           seed
+		worker_count:   4
+		ops_per_worker: 4
+		max_callbacks:  16
+		max_children:   16
+	}, stress_parked_op, voidptr(pstate)) {
+		chist.destroy()
+		th.wait()
+		assert false
+	} else {
+		th.wait()
+		assert errors.code_of(err) == bctx.err_canceled
+		errors.destroy_error(err)
+	}
+	assert stdatomic.load_i64(&pstate.active_workers) == 0
+
+	// Pre-canceled context aborts start gate before any worker op_fn executes.
+	mut cctx2, ch2 := bctx.with_cancel(mut root, bctx.ContextOptions{
+		max_callbacks: 16
+		max_children:  16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	ch2.cancel()
+	mut pstate2 := &ParkedStressState{}
+	defer {
+		ch2.close()
+		unsafe { free(pstate2) }
+		cctx2.destroy()
+	}
+	if mut chist2 := run_stress[int, int](mut cctx2, StressConfig{
+		seed:           seed
+		worker_count:   4
+		ops_per_worker: 4
+		max_callbacks:  16
+		max_children:   16
+	}, stress_parked_op, voidptr(pstate2)) {
+		chist2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == bctx.err_canceled
+		errors.destroy_error(err)
+	}
+	assert stdatomic.load_i64(&pstate2.active_workers) == 0
+	assert stdatomic.load_i64(&pstate2.entered) == 0
+}
+
+fn always_true_inv(_ int, _ &clock.ManualClock, _ voidptr) bool {
+	return true
+}
+
+fn failing_actor_step_code(actor_id int, _ int, _ &clock.ManualClock, ud voidptr) ActorStepResult {
+	code := unsafe { &int(ud) }
+	if actor_id == 0 {
+		return ActorStepResult{
+			status:     .failed
+			advance_ns: 1
+			error_code: *code
+		}
+	}
+	return ActorStepResult{
+		status:     .completed
+		advance_ns: 1
+	}
+}
+
+fn test_replay_schedule_verdict_divergence() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(42, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	// (a) .invariant_violated schedule replayed with true invariant -> err_replay_divergence.
+	mut st := PctBugState{}
+	mut exp := explore_schedules(ScheduleConfig{
+		seed:            seed
+		policy:          .pct_bug_depth
+		actor_count:     2
+		max_steps:       3
+		bug_depth:       2
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, 32, pct_reset, pct_step, pct_inv, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		exp.destroy()
+	}
+	assert exp.status == .found_violation
+	assert exp.failing_report.schedule.terminal_status == .invariant_violated
+	pct_reset(seed, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+	}
+	if mut bad_rep := replay_schedule(&exp.failing_report.schedule, pct_step, always_true_inv,
+		voidptr(&st)) {
+		bad_rep.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// (b) .actor_failed schedule replayed with changed error_code -> err_replay_divergence.
+	mut err_code := 7001
+	mut fail_rep := run_schedule(ScheduleConfig{
+		seed:            seed
+		policy:          .round_robin
+		actor_count:     2
+		max_steps:       4
+		bug_depth:       0
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, failing_actor_step_code, unsafe { nil }, voidptr(&err_code)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		fail_rep.destroy()
+	}
+	assert fail_rep.status == .actor_failed
+	assert fail_rep.schedule.terminal_status == .actor_failed
+	assert fail_rep.schedule.failed_actor == 0
+	assert fail_rep.schedule.failure_code == 7001
+
+	err_code = 7002
+	if mut bad_fail := replay_schedule(&fail_rep.schedule, failing_actor_step_code,
+		unsafe { nil }, voidptr(&err_code)) {
+		bad_fail.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// (c) unset terminal_status must fail closed with err_invalid_config.
+	mut unset_sched := Schedule{
+		seed:            fail_rep.schedule.seed
+		policy:          fail_rep.schedule.policy
+		actor_count:     fail_rep.schedule.actor_count
+		max_steps:       fail_rep.schedule.max_steps
+		bug_depth:       fail_rep.schedule.bug_depth
+		initial_wall:    fail_rep.schedule.initial_wall
+		initial_mono_ns: fail_rep.schedule.initial_mono_ns
+		choices:         fail_rep.schedule.choices.clone()
+	}
+	defer {
+		unset_sched.destroy()
+	}
+	if mut bad_unset := replay_schedule(&unset_sched, failing_actor_step_code, unsafe { nil },
+		voidptr(&err_code)) {
+		bad_unset.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+}
+
+struct BlockedPriorityZeroState {
+mut:
+	phase       int
+	actor1_done bool
+	bug         bool
+}
+
+fn bpz_reset(_ check.Seed, ud voidptr) ! {
+	mut st := unsafe { &BlockedPriorityZeroState(ud) }
+	st.phase = 0
+	st.actor1_done = false
+	st.bug = false
+}
+
+fn bpz_step(actor_id int, actor_step int, _ &clock.ManualClock, ud voidptr) ActorStepResult {
+	mut st := unsafe { &BlockedPriorityZeroState(ud) }
+	if actor_id == 0 {
+		if !st.actor1_done {
+			return ActorStepResult{
+				status:     .blocked
+				advance_ns: 0
+			}
+		}
+		return ActorStepResult{
+			status:     .completed
+			advance_ns: 1
+		}
+	}
+	if actor_id == 1 {
+		if actor_step == 0 {
+			st.phase = 1
+			return ActorStepResult{
+				status:     .yielded
+				advance_ns: 1
+			}
+		}
+		if actor_step == 1 {
+			st.phase = 2
+			return ActorStepResult{
+				status:     .yielded
+				advance_ns: 1
+			}
+		}
+		st.phase = 3
+		st.actor1_done = true
+		return ActorStepResult{
+			status:     .completed
+			advance_ns: 1
+		}
+	}
+	if st.phase == 2 {
+		st.bug = true
+	}
+	return ActorStepResult{
+		status:     .completed
+		advance_ns: 1
+	}
+}
+
+fn bpz_inv(_ int, _ &clock.ManualClock, ud voidptr) bool {
+	st := unsafe { &BlockedPriorityZeroState(ud) }
+	return !st.bug
+}
+
+fn test_pct_demotes_runnable_actor_past_blocked_priority_zero() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(123, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut st := BlockedPriorityZeroState{}
+	mut rr_rep := run_schedule(ScheduleConfig{
+		seed:            seed
+		policy:          .round_robin
+		actor_count:     3
+		max_steps:       6
+		bug_depth:       0
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, bpz_step, bpz_inv, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rr_rep.destroy()
+	}
+	assert rr_rep.status == .completed
+	assert rr_rep.passed
+
+	mut exp := explore_schedules(ScheduleConfig{
+		seed:            seed
+		policy:          .pct_bug_depth
+		actor_count:     3
+		max_steps:       5
+		bug_depth:       2
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, 64, bpz_reset, bpz_step, bpz_inv, voidptr(&st)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		exp.destroy()
+	}
+	assert exp.status == .found_violation
+	assert !exp.passed
+	assert exp.failing_report.status == .invariant_violated
+}
+
+fn stress_must_not_run(mut _ bctx.Context, _ int, _ int, mut _ random.Rng, mut _ History[int, int], ud voidptr) ! {
+	mut ran := unsafe { &i64(ud) }
+	stdatomic.add_i64(ran, 1)
+}
+
+fn test_run_stress_checked_mul_overflow_rejects_before_workers() {
+	seed := check.seed_from_u64(55, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut root := bctx.background()
+	mut ran := i64(0)
+	overflow_ops := int((u64(1) << 62) + 1)
+	if mut h := run_stress[int, int](mut root, StressConfig{
+		seed:           seed
+		worker_count:   4
+		ops_per_worker: overflow_ops
+		max_callbacks:  8
+		max_children:   8
+	}, stress_must_not_run, voidptr(&ran)) {
+		h.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	assert stdatomic.load_i64(&ran) == 0
+}

@@ -1,0 +1,119 @@
+drift = "0.3"
+id = "check-concurrent"
+intent = "Verify zero-value History fail-closed checks, interval/capacity validation, exact bounded Wing-Gong-Lowe linearizability checking (concrete witness IDs under forced hash collisions, stale-read counterexamples, boundary ordering, pending operations, honest budget exhaustion), deterministic ManualClock/PCT schedule replay and deadlock detection, and abort-safe TaskGroup multi-threaded stress recording in module check.concurrent."
+
+[use]
+profile = "check-api@1"
+
+[scope]
+surface = "check.concurrent"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["concurrent/**"]
+
+[cases.history-zero-value-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "history_zero_invoke"
+when.int_input = 0
+then.ok = false
+then.error_code = "40302"
+then.category = "invalid_input"
+
+[cases.history-invalid-interval-rejected]
+at = ["unit"]
+writes = []
+when.operation = "history_inverted_interval"
+when.int_input = 10
+when.int_arg = 5
+then.ok = false
+then.error_code = "40305"
+then.category = "invalid_input"
+
+[cases.history-full-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "history_full_atomic"
+when.int_input = 2
+then.ok = false
+then.error_code = "40304"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.linearizability-overlapping-writes-witness-under-hash-collision]
+at = ["unit"]
+writes = ["state"]
+when.operation = "lin_overlap_writes_const_hash"
+when.int_input = 1
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.status = "linearizable"
+then.witness_ids = [1, 0, 2]
+then.bool_output = true
+
+[cases.linearizability-stale-read-counterexample]
+at = ["unit"]
+writes = ["state"]
+when.operation = "lin_stale_read"
+then.ok = true
+then.error_code = ""
+then.status = "non_linearizable"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.linearizability-boundary-order-distinction]
+at = ["unit"]
+writes = ["state"]
+when.operation = "lin_boundary_order"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.linearizability-incomplete-op-policies]
+at = ["unit"]
+writes = ["state"]
+when.operation = "lin_pending_policies"
+then.ok = true
+then.error_code = ""
+then.int_output = 40309
+then.bool_output = true
+
+[cases.linearizability-budget-exhausted-honest]
+at = ["unit"]
+writes = ["state"]
+when.operation = "lin_budget_exhausted"
+when.int_input = 1
+then.ok = true
+then.error_code = ""
+then.status = "budget_exhausted"
+then.bool_output = false
+
+[cases.schedule-pct-replay-and-deadlock-detected]
+at = ["unit"]
+writes = ["state"]
+when.operation = "schedule_pct_and_deadlock"
+when.int_input = 42
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.status = "deadlocked"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.stress-run-joins-and-records-linearizable-history]
+at = ["unit"]
+writes = ["state"]
+when.operation = "stress_linearizable"
+when.int_input = 4
+when.int_arg = 8
+then.ok = true
+then.error_code = ""
+then.status = "linearizable"
+then.int_output = 32
+then.bool_output = true

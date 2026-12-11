@@ -1,0 +1,123 @@
+drift = "0.3"
+id = "check-core"
+intent = "Verify reproducible Seed derivation and hex wire round-trip, fail-closed zero-value and unset-algorithm errors, error-atomic full-span sampling, strict well-founded shrinking, property falsification preserving exact failure codes, and state-aware model shrinking with vacuous-transition rejection in root module check."
+
+[use]
+profile = "check-api@1"
+
+[scope]
+surface = "check"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v"]
+
+[cases.seed-hex-roundtrip-and-split-disjoint]
+at = ["unit"]
+writes = ["out"]
+when.operation = "seed_roundtrip_split"
+when.text_arg = "xoshiro256ss_v1:000000000000002a:0000000000000007"
+then.ok = true
+then.error_code = ""
+then.text_output = "xoshiro256ss_v1:000000000000002a:0000000000000007"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.seed-zero-value-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "seed_zero_rng"
+then.ok = false
+then.error_code = "40002"
+then.category = "invalid_input"
+
+[cases.seed-unset-algorithm-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "seed_unset"
+when.int_input = 42
+when.int_arg = 1
+then.ok = false
+then.error_code = "40001"
+then.category = "invalid_input"
+
+[cases.parse-seed-malformed-rejected]
+at = ["unit"]
+writes = []
+when.operation = "parse_seed_bad"
+when.text_arg = "pcg32_v1:zzzz:0000"
+then.ok = false
+then.error_code = "40010"
+then.category = "invalid_input"
+
+[cases.sample-i64-inverted-range-atomic]
+at = ["unit"]
+writes = []
+when.operation = "sample_i64_inverted_atomic"
+when.int_input = 101
+when.int_arg = 10
+when.int_limit = -5
+then.ok = false
+then.error_code = "40003"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.sample-weighted-index-overflow-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "sample_weighted_overflow"
+when.int_input = 99
+then.ok = false
+then.error_code = "40006"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.shrink-i64-min-i64-strict-progress]
+at = ["unit"]
+writes = []
+when.operation = "shrink_min_i64"
+when.int_input = 0
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.property-falsified-minimizes-same-failure-code]
+at = ["unit"]
+writes = ["state"]
+when.operation = "property_falsify_shrink"
+when.int_input = 2026
+when.int_arg = 50
+when.int_limit = 700
+then.ok = true
+then.error_code = ""
+then.status = "falsified"
+then.int_output = 50
+then.int_secondary = 700
+then.bool_output = true
+
+[cases.property-unset-verdict-and-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "property_unset_verdict"
+when.int_input = 42
+then.ok = false
+then.error_code = "40011"
+then.category = "invalid_input"
+
+[cases.model-falsified-shrinks-and-vacuous-rejected]
+at = ["unit"]
+writes = ["state"]
+when.operation = "model_shrink_and_vacuous"
+when.int_input = 77
+when.int_arg = 3
+when.int_limit = 10
+then.ok = true
+then.error_code = ""
+then.status = "vacuous_transitions"
+then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true

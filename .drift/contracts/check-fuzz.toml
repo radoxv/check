@@ -1,0 +1,123 @@
+drift = "0.3"
+id = "check-fuzz"
+intent = "Verify target-bound deduplicated Corpus budgets and atomicity, zero-value fail-closed checks, CRC32C-framed Case encode/decode integrity, version-checked replay, deterministic bounded Mutator output, and exact-code crash minimization in module check.fuzz."
+
+[use]
+profile = "check-api@1"
+
+[scope]
+surface = "check.fuzz"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["fuzz/**"]
+
+[cases.corpus-zero-value-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "corpus_zero_add"
+when.text_arg = "abc"
+then.ok = false
+then.error_code = "40102"
+then.category = "invalid_input"
+
+[cases.corpus-dedup-and-byte-budget-enforced]
+at = ["unit"]
+writes = ["state"]
+when.operation = "corpus_dedup_budget"
+when.int_input = 4
+when.int_arg = 16
+when.text_arg = "abc"
+when.text_secondary = "xyz"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 6
+then.bool_output = true
+
+[cases.corpus-full-rejection-atomic]
+at = ["unit"]
+writes = []
+when.operation = "corpus_full_atomic"
+when.int_input = 2
+when.text_arg = "new-item"
+then.ok = false
+then.error_code = "40105"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.case-encode-decode-roundtrip-valid]
+at = ["unit"]
+writes = ["out"]
+when.operation = "case_roundtrip"
+when.int_input = 42
+when.int_arg = 707
+when.text_arg = "hello-fuzz"
+then.ok = true
+then.error_code = ""
+then.text_output = "hello-fuzz"
+then.int_output = 707
+then.bool_output = true
+
+[cases.case-corrupted-crc-and-length-rejected]
+at = ["unit"]
+writes = []
+when.operation = "case_corrupt_crc"
+when.text_arg = "payload"
+then.ok = false
+then.error_code = "40109"
+then.category = "corrupt"
+
+[cases.case-replay-version-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "case_version_mismatch"
+when.int_input = 1
+when.int_arg = 2
+then.ok = false
+then.error_code = "40110"
+then.category = "conflict"
+
+[cases.mutator-bounded-and-deterministic]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "mutator_det_bounded"
+when.int_input = 99
+when.int_arg = 32
+when.text_arg = "seed-input"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.fuzz-run-empty-corpus-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "fuzz_empty_corpus"
+then.ok = false
+then.error_code = "40106"
+then.category = "invalid_input"
+
+[cases.fuzz-run-finds-and-minimizes-exact-crash-code]
+at = ["unit"]
+writes = ["state"]
+when.operation = "fuzz_find_minimize_exact"
+when.int_input = 2026
+when.int_arg = 600
+when.text_arg = "BUG!"
+then.ok = true
+then.error_code = ""
+then.text_output = "BUG!"
+then.int_output = 9001
+then.bool_output = true
+
+[cases.case-minimize-non-reproducible-rejected]
+at = ["unit"]
+writes = []
+when.operation = "minimize_non_crash"
+when.text_arg = "safe-bytes"
+then.ok = false
+then.error_code = "40112"
+then.category = "conflict"

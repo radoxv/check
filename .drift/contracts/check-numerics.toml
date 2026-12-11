@@ -1,0 +1,130 @@
+drift = "0.3"
+id = "check-numerics"
+intent = "Verify fail-closed NumericMode and Tolerance validation, exact IEEE 754 ULP distance across sign boundaries (hex bit-exact), signed-zero/NaN/Inf/subnormal precedence rules, overflow-safe scaled comparisons and aggregates, compensated reference oracles, atomic ill-conditioned corpora, and strict metamorphic violation detection in module check.numerics."
+
+[use]
+profile = "check-api@1"
+
+[scope]
+surface = "check.numerics"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["numerics/**"]
+
+[cases.unset-mode-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "unset_mode"
+when.float_input = 1.0
+when.float_arg = 1.0
+then.ok = false
+then.error_code = "40404"
+then.category = "invalid_input"
+
+[cases.invalid-tolerance-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "invalid_tolerance"
+when.float_tol = -0.01
+then.ok = false
+then.error_code = "40403"
+then.category = "invalid_input"
+
+[cases.ulp-distance-exact-cross-zero-hex]
+at = ["unit"]
+writes = []
+when.operation = "ulp_cross_zero"
+when.text_arg = "8000000000000001"
+when.text_secondary = "0000000000000001"
+then.ok = true
+then.error_code = ""
+then.hex_output = "0000000000000002"
+then.bool_output = true
+
+[cases.signed-zero-strict-vs-ignore-policy]
+at = ["unit"]
+writes = []
+when.operation = "signed_zero_modes"
+when.text_arg = "8000000000000000"
+when.text_secondary = "0000000000000000"
+then.ok = true
+then.error_code = ""
+then.reason = "signed_zero_mismatch"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.nan-and-inf-policies-exhaustive]
+at = ["unit"]
+writes = []
+when.operation = "nan_inf_policies"
+when.text_arg = "7ff8000000000001"
+when.text_secondary = "fff8000000000002"
+then.ok = true
+then.error_code = ""
+then.int_output = 40407
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.subnormal-ftz-preserves-sign]
+at = ["unit"]
+writes = []
+when.operation = "subnormal_ftz_vs_exact"
+when.text_arg = "8000000000000001"
+when.text_secondary = "8000000000000000"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.overflow-safe-extreme-finite-compare]
+at = ["unit"]
+writes = []
+when.operation = "extreme_finite_overflow"
+when.float_input = 1.5e308
+when.float_arg = -1.5e308
+when.float_tol = 1.5
+then.ok = true
+then.error_code = ""
+then.reason = "rel_exceeded"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.compare-slices-scaled-mean-rms-and-worst-index]
+at = ["unit"]
+writes = []
+when.operation = "compare_slices_scaled_stats"
+when.samples = [0.0, 1.0e308]
+when.samples_b = [0.0, 0.0]
+when.float_tol = 1.0
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.oracle-sum-and-dot-recover-cancellation]
+at = ["unit"]
+writes = []
+when.operation = "oracle_cancellation"
+when.samples = [1.0e16, 1.0, -1.0e16]
+then.ok = true
+then.error_code = ""
+then.float_output = 1.0
+then.float_secondary = 1.0
+
+[cases.ill-cond-small-buf-atomic-and-metamorphic-strict]
+at = ["unit"]
+writes = []
+when.operation = "ill_cond_and_metamorphic"
+when.int_input = 1
+when.samples = [2.0]
+when.samples_b = [1.0]
+then.ok = false
+then.error_code = "40409"
+then.category = "invalid_input"
+then.reason = "order_violated"
+then.bool_output = false

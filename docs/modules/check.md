@@ -1,0 +1,391 @@
+# Module `check` (`import check`)
+
+**Priority:** P0 · **Layer:** 0 (root module) · **Error codes:** `40000..40099`
+
+Root module providing explicit-seed reproducibility (`Seed`), unbiased and
+explicit-edge-weighted generators (`Gen[T]`), bounded deterministic shrinkers
+(`Shrinker[T]`), property verification (`run_property`, `property`), and
+state-aware model-based testing (`run_model`) with periodic restarts,
+anti-vacuous transition tracking, and command-sequence minimization.
+
+## Imports
+
+`base.errors`, `memory`, `kernels.random`, `math`.
+
+## Constants & Error Codes (`40000..40099`)
+
+```v
+pub const version = '0.1.0'
+pub const seed_text_max_len = 49 // e.g. xoshiro256ss_v1:<16-hex>:<16-hex>
+
+pub const err_invalid_config = 40001       // .invalid_input
+pub const err_uninitialized = 40002        // .invalid_input
+pub const err_invalid_range = 40003        // .invalid_input
+pub const err_invalid_input = 40004        // .invalid_input
+pub const err_empty_domain = 40005         // .invalid_input
+pub const err_limit_exceeded = 40006       // .limit_exceeded
+pub const err_property_failed = 40007      // .conflict
+pub const err_discards_exhausted = 40008   // .limit_exceeded
+pub const err_buffer_too_small = 40009     // .invalid_input
+pub const err_invalid_seed_text = 40010    // .invalid_input
+pub const err_invalid_verdict = 40011      // .invalid_input
+```
+
+## Public API
+
+### 1. Reproducible `Seed` (Value Type, 0 Heap Allocations)
+
+Zero value `Seed{}` has algorithm `.unset` and fails closed on every fallible
+operation (`err_uninitialized` `40002`). Constructing via `new_seed` or
+`seed_from_u64` with `.unset` fails closed with `err_invalid_config` (`40001`).
+
+```v
+pub struct Seed {
+	lo_val   u64
+	hi_val   u64
+	algo_val random.Algorithm
+}
+
+pub fn new_seed(lo u64, hi u64, algo random.Algorithm) !Seed
+pub fn seed_from_u64(value u64, algo random.Algorithm) !Seed
+pub fn parse_seed(text string) !Seed
+
+pub fn (s Seed) is_valid() bool
+pub fn (s Seed) lo() u64
+pub fn (s Seed) hi() u64
+pub fn (s Seed) algorithm() random.Algorithm
+pub fn (s Seed) rng() !random.Rng
+pub fn (s Seed) split() !(Seed, Seed)
+pub fn (s Seed) derive(index u64) !Seed
+pub fn (s Seed) format_hex_into(mut dst []u8) !int
+```
+
+- **Canonical wire token (`format_hex_into` / `parse_seed`):**
+  `<algo>:<16-hex-lo>:<16-hex-hi>` where `<algo>` is `pcg32_v1` (42 bytes) or
+  `xoshiro256ss_v1` (49 bytes = `seed_text_max_len`), strictly lowercase hex
+  (`0-9a-f`) so `parse_seed` -> `format_hex_into` is an exact identity. Rejects
+  undersized `dst` with `err_buffer_too_small`, and uppercase hex, malformed
+  text, trailing garbage, wrong hex width, or unknown algorithm with
+  `err_invalid_seed_text`.
+- **Versioned domain-separated derivation (wrapping 64-bit SplitMix64):**
+  - `derive(index)` mixes `(lo, hi, index)` with domain tag
+    `0x6a09e667f3bcc908`.
+  - `split()` derives left child with tag `0xbb67ae8584caa73b` and right child
+    with tag `0x3c6ef372fe94f82b`, ensuring `split()` never aliases
+    `derive(index)` for any `index`.
+  - **PCG bit-63 equivalence note:** upstream `kernels.random` initializes
+    `pcg32_v1` increment as `(hi << 1) | 1`, so two manually constructed
+    `pcg32_v1` seeds with identical `lo` and `hi` differing solely in bit 63
+    yield identical streams. `xoshiro256ss_v1` uses all 128 seed bits.
+
+### 2. Generators (`Gen[T]`, `EdgeBias`, Unbiased Samplers)
+
+```v
+pub enum EdgePolicy {
+	unset
+	uniform_only
+	edge_weighted
+}
+
+pub struct EdgeBias {
+pub:
+	policy        EdgePolicy
+	edge_permille u16 // 0 when uniform_only; 1..500 when edge_weighted
+}
+
+pub fn uniform_bias() EdgeBias
+pub fn edge_weighted_bias(permille u16) !EdgeBias
+pub fn (b EdgeBias) validate() !
+
+pub enum NonFiniteGenPolicy {
+	unset
+	finite_only
+	include_specials
+}
+
+pub type SampleFn[T] = fn (mut random.Rng, int, voidptr) !T
+
+pub struct Gen[T] {
+	sample_fn   SampleFn[T] = unsafe { nil }
+	user_data   voidptr
+	initialized bool
+}
+
+pub fn new_gen[T](sample_fn SampleFn[T], user_data voidptr) !Gen[T]
+pub fn (g Gen[T]) is_valid() bool
+pub fn (g Gen[T]) sample(seed Seed, size int) !T
+pub fn (g Gen[T]) sample_from(mut rng random.Rng, size int) !T
+
+pub fn sample_i64(mut rng random.Rng, low i64, high i64, bias EdgeBias) !i64
+pub fn sample_u64(mut rng random.Rng, low u64, high u64, bias EdgeBias) !u64
+pub fn sample_bool(mut rng random.Rng) !bool
+pub fn sample_f64(mut rng random.Rng, low f64, high f64, nf NonFiniteGenPolicy, bias EdgeBias) !f64
+pub fn sample_bytes_into(mut rng random.Rng, min_len int, max_len int, mut dst []u8) !int
+pub fn sample_ascii_into(mut rng random.Rng, min_len int, max_len int, mut dst []u8) !int
+pub fn sample_weighted_index(mut rng random.Rng, weights []u64) !int
+```
+
+- **Inclusive full-span bounds:** `sample_i64` covers inclusive `[low, high]`
+  including `[min_i64, max_i64]` and extreme singletons (`[min_i64, min_i64]`,
+  `[max_i64, max_i64]`) without overflow. Computes unsigned
+  `span = u64(high) - u64(low)`; when `span == max_u64`, draws `next_u64()`
+  directly; otherwise uses Lemire rejection `next_u64_bounded(span + 1)` (zero
+  modulo bias). Same full-span handling for `sample_u64`.
+- **Deduplicated edge branch & mixture semantics:** Under `.edge_weighted`,
+  `edge_permille / 1000` is the probability of taking the **edge branch** (not
+  total probability of observing an edge value, since uniform draws can also
+  hit boundaries). Candidates are constructed with overflow-safe neighbor
+  guards (`low+1` only if `low < high`, `high-1` only if `high > low`, plus
+  in-range `0`, `1`, `-1`) and deduplicated before uniform selection.
+- **`sample_f64` contract:** Requires finite `low <= high`. Rejects
+  `nf == .include_specials && bias.policy == .uniform_only` with
+  `err_invalid_config` (no hidden special-value probability!). Under
+  `.finite_only`, handles singleton `low == high` directly; for `low < high`,
+  uniform branch draws from `[low, high)` and edge branch selects from
+  deduplicated in-range finite boundaries `{low, high, 0.0, 1.0, -1.0}`. Under
+  `.include_specials` + `.edge_weighted`, the edge branch splits 50/50 between
+  in-range finite boundaries and the 7 explicit IEEE specials
+  `[-0.0, +0.0, -min_subnormal, +min_subnormal, -Inf, +Inf, qNaN]`.
+- **Error atomicity:** Invalid ranges, invalid `EdgeBias`, non-finite bounds,
+  undersized `dst` (`err_buffer_too_small`), empty/all-zero `weights`
+  (`err_empty_domain`), or `u64`-overflowing weight sums (`err_limit_exceeded`
+  `40006`) fail closed **before** advancing `rng` or writing `dst`.
+
+### 3. Deterministic Shrinking (`Shrinker[T]`)
+
+```v
+pub enum ShrinkPolicy {
+	unset
+	disabled
+	enabled
+}
+
+pub enum ShrinkMatchPolicy {
+	unset
+	any_fail
+	same_failure_code
+}
+
+pub type ShrinkFn[T] = fn (current T, attempt int, user_data voidptr) ?T
+
+pub struct Shrinker[T] {
+	shrink_fn   ShrinkFn[T] = unsafe { nil }
+	user_data   voidptr
+	initialized bool
+}
+
+pub fn new_shrinker[T](shrink_fn ShrinkFn[T], user_data voidptr) !Shrinker[T]
+pub fn (s Shrinker[T]) is_valid() bool
+pub fn (s Shrinker[T]) candidate(current T, attempt int) ?T
+
+pub fn shrink_i64_toward(current i64, target i64, attempt int) ?i64
+pub fn shrink_u64_toward(current u64, target u64, attempt int) ?u64
+pub fn shrink_f64_toward(current f64, target f64, attempt int) ?f64
+pub fn shrink_bytes_into(current []u8, attempt int, mut out []u8) !(int, bool)
+```
+
+- **Strict well-founded progress:**
+  - `shrink_i64_toward` / `shrink_u64_toward`: strictly lowers `u64` distance
+    to `target`, never emits `current`, handles `min_i64` and `max_u64`
+    without overflow.
+  - `shrink_f64_toward`: rejects non-finite `target` (`none`), strictly lowers
+    lexicographic rank `(special_rank, ulp_dist_to_target)` where `NaN` = rank
+    3 -> `+-Inf` = rank 2 -> `-0.0` (when `target == +0.0`) = rank 1 -> finite
+    = rank 0 (trying `target`, truncation toward `target`, and exact midpoint
+    halving strictly reducing ULP distance). Never emits `current` itself.
+  - `shrink_bytes_into`: returns `(candidate_len, true)` when candidate exists,
+    `(0, false)` when candidates are exhausted (or `attempt < 0`), and fails
+    closed with `err_buffer_too_small` (`40009`) if `out.len < candidate_len`
+    (never hides buffer error as `none`).
+
+### 4. Property Runner (`run_property`, `property`)
+
+```v
+pub enum CheckVerdict {
+	unset
+	pass
+	fail
+	discard
+}
+
+pub struct Verdict {
+pub:
+	status       CheckVerdict
+	failure_code int
+}
+
+pub fn verdict_pass() Verdict
+pub fn verdict_fail(failure_code int) Verdict
+pub fn verdict_discard() Verdict
+
+pub type PropertyFn[T] = fn (value T, user_data voidptr) Verdict
+
+pub enum ValueLifetime {
+	unset
+	value_pod
+	owned_drop
+}
+
+pub type DropFn[T] = fn (mut T)
+
+pub enum PropertyStatus {
+	unset
+	passed
+	falsified
+	exhausted_discards
+	generator_failed
+}
+
+pub struct PropertyConfig {
+pub:
+	seed                Seed
+	cases               int
+	max_discards        int
+	min_size            int
+	max_size            int
+	shrink_policy       ShrinkPolicy
+	shrink_match        ShrinkMatchPolicy // required != .unset when .enabled; must be .unset when .disabled
+	max_shrink_steps    int
+	max_shrink_attempts int
+	value_lifetime      ValueLifetime
+}
+
+pub struct PropertyReport[T] {
+	lifetime ValueLifetime
+	drop_fn  DropFn[T] = unsafe { nil }
+pub:
+	status                  PropertyStatus
+	passed                  bool
+	root_seed               Seed
+	failing_seed            Seed
+	cases_run               int
+	discards                int
+	failing_case_index      int
+	failing_case_size       int
+	shrink_steps            int
+	shrink_attempts         int
+	shrink_budget_exhausted bool
+	failure_code            int
+	has_counterexample      bool
+pub mut:
+	counterexample T
+}
+
+pub fn (mut r PropertyReport[T]) destroy()
+
+pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrinker Shrinker[T], drop_fn DropFn[T], user_data voidptr) !PropertyReport[T]
+pub fn property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrinker Shrinker[T], drop_fn DropFn[T], user_data voidptr) !PropertyReport[T]
+```
+
+- **Fail-closed config & verdict rules:**
+  - Rejects invalid `seed`, `cases <= 0`, `max_discards < 0`, `min_size < 0`,
+    `max_size < min_size`, `.unset` `shrink_policy`/`value_lifetime`,
+    contradictory shrink configs (`.enabled` requires `shrinker.is_valid()`,
+    `shrink_match != .unset`, `max_shrink_steps > 0`,
+    `max_shrink_attempts >= max_shrink_steps`; `.disabled` requires
+    `shrink_match == .unset`, `max_shrink_steps == 0`,
+    `max_shrink_attempts == 0`), or contradictory `drop_fn`.
+  - Returning `Verdict{ status: .unset }` fails closed immediately with
+    `err_invalid_verdict` (`40011`) after dropping any live owned value —
+    never misreported as `.passed` or `.falsified`.
+  - In `run_property`, `case_seed = cfg.seed.derive(u64(attempt_index))` uses
+    the stable attempt counter across passes and discards so replaying
+    `gen.sample(report.failing_seed, report.failing_case_size)` reproduces the
+    exact original input.
+  - `property` returns `PropertyReport[T]` only on `.passed`; otherwise it
+    calls `rep.destroy()` and returns `err_property_failed` (`40007`) on
+    `.falsified`, `err_discards_exhausted` (`40008`) on `.exhausted_discards`,
+    or `err_invalid_input` (`40004`) on `.generator_failed` (destroying any
+    caught generator `IError` via `errors.destroy_error(err)` first so 0 bytes
+    leak under `-gc none`).
+  - **Callback contract (`.owned_drop`):** `Gen` returns a freshly owned `T`,
+    `prop` borrows `T`, and `Shrinker` MUST return a freshly owned non-aliasing
+    `T` so dropping old `best` never invalidates `cand` and vice versa.
+
+### 5. State-Aware Model Testing (`run_model`)
+
+```v
+pub enum ModelStepOutcome {
+	unset
+	accepted
+	rejected
+	mismatch
+}
+
+pub struct StepResult {
+pub:
+	outcome      ModelStepOutcome
+	failure_code int
+}
+
+pub type ModelInitFn[M, S] = fn (Seed, voidptr) !(M, S)
+pub type ModelGenCmdFn[M, C] = fn (mut random.Rng, &M, int, voidptr) !C
+pub type ModelStepFn[M, S, C] = fn (mut M, mut S, C, voidptr) StepResult
+pub type ModelDestroyFn[M, S] = fn (mut M, mut S, voidptr)
+
+pub struct ModelConfig {
+pub:
+	seed                Seed
+	restarts            int
+	steps_per_run       int
+	min_accepted_steps  u64               // required >= 1 and <= restarts * steps_per_run
+	shrink_policy       ShrinkPolicy
+	shrink_match        ShrinkMatchPolicy // required != .unset when .enabled; .unset when .disabled
+	max_shrink_steps    int
+	max_shrink_attempts int
+}
+
+pub enum ModelStatus {
+	unset
+	passed
+	falsified
+	vacuous_transitions
+}
+
+pub struct ModelReport[C] {
+pub:
+	status                  ModelStatus
+	passed                  bool
+	root_seed               Seed
+	failing_seed            Seed
+	restarts_run            int
+	failing_run             int
+	total_steps             u64
+	accepted_steps          u64
+	rejected_steps          u64
+	original_cmd_len        int
+	shrunk_cmd_len          int
+	mismatch_step           int
+	shrink_steps            int
+	shrink_attempts         int
+	shrink_budget_exhausted bool
+	failure_code            int
+pub mut:
+	failing_commands []C
+}
+
+pub fn (mut r ModelReport[C]) destroy()
+
+pub fn run_model[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], gen_fn ModelGenCmdFn[M, C], step_fn ModelStepFn[M, S, C], destroy_fn ModelDestroyFn[M, S], user_data voidptr) !ModelReport[C]
+```
+
+- Commands `C` must be POD/value types (no heap pointers).
+- `cfg.min_accepted_steps` MUST be `>= 1` and `<= u64(cfg.restarts) * u64(cfg.steps_per_run)`
+  (fail closed on `0` or unreachable minimum).
+- `ModelStepOutcome.unset` fails closed immediately with `err_invalid_verdict`
+  (`40011`) after invoking `destroy_fn`.
+- `ModelStepOutcome.rejected` MUST leave `(M, S)` unchanged.
+- On `.mismatch`, truncates at `mismatch_step + 1`; under `.enabled` shrinking,
+  re-runs each delta-debugging candidate from a fresh `init_fn(failing_seed)`
+  (and calls `destroy_fn` on every trial), preserving `ShrinkMatchPolicy`
+  (exact `failure_code` under `.same_failure_code`) and updating `mismatch_step`
+  to the replayed mismatch index of the minimized sequence.
+- If no mismatch occurs across all restarts but `accepted_steps <
+  cfg.min_accepted_steps`, returns `ModelStatus.vacuous_transitions`
+  (`passed == false`).
+
+## Epistemic Limits
+
+Property testing and model-based testing falsify bugs within explicit sample
+and shrink budgets; passing `N` cases does not prove universal correctness or
+replace DRIFT contracts or formal verification.

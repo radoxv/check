@@ -1,0 +1,123 @@
+drift = "0.3"
+id = "check-fault"
+intent = "Verify named-point FaultPlan and heap-backed FaultInjector validation, zero-value fail-closed checks, owner-bound PointId rejection, deterministic once/after/every/probabilistic schedules, unknown-point policies (reject and pass-through), ManualClock virtual-time traces, Failure.raise(), and atomic capacity limits in module check.fault."
+
+[use]
+profile = "check-api@1"
+
+[scope]
+surface = "check.fault"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["fault/**"]
+
+[cases.injector-zero-value-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "injector_zero_check"
+when.text_arg = "io.read"
+then.ok = false
+then.error_code = "40202"
+then.category = "invalid_input"
+
+[cases.point-name-invalid-and-foreign-id-rejected]
+at = ["unit"]
+writes = []
+when.operation = "point_invalid_and_foreign"
+when.text_arg = "bad point name!"
+then.ok = false
+then.error_code = "40203"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.fail-next-triggers-once-then-passes]
+at = ["unit"]
+writes = ["state"]
+when.operation = "fail_next_once"
+when.text_arg = "io.write"
+when.int_input = 50001
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = true
+
+[cases.fail-after-schedule-exact-pattern]
+at = ["unit"]
+writes = ["state"]
+when.operation = "fail_after_exact"
+when.int_input = 2
+when.int_arg = 2
+when.int_limit = 6
+then.ok = true
+then.error_code = ""
+then.text_output = "0,0,1,1,0,0"
+then.bool_output = true
+
+[cases.fail-probabilistic-deterministic-replay]
+at = ["unit"]
+writes = ["state"]
+when.operation = "fail_probabilistic_replay"
+when.int_input = 55
+when.int_arg = 500
+when.int_limit = 32
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.unknown-point-reject-atomic]
+at = ["unit"]
+writes = []
+when.operation = "unknown_point_reject"
+when.text_arg = "net.dial"
+then.ok = false
+then.error_code = "40207"
+then.category = "not_found"
+then.bool_output = true
+
+[cases.unknown-point-pass-through-records-hit]
+at = ["unit"]
+writes = ["state"]
+when.operation = "unknown_point_pass_through"
+when.text_arg = "net.dial"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = false
+
+[cases.manual-clock-delay-and-trace-timestamps]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "manual_clock_delay_trace"
+when.int_input = 1000
+when.int_arg = 5000
+then.ok = true
+then.error_code = ""
+then.int_output = 5000
+then.int_secondary = 6000
+then.bool_output = true
+
+[cases.failure-raise-non-error-kind-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "failure_raise_non_err"
+when.int_input = 4
+then.ok = false
+then.error_code = "40209"
+then.category = "invalid_input"
+
+[cases.rule-limit-exceeded-atomic]
+at = ["unit"]
+writes = []
+when.operation = "rule_limit_atomic"
+when.int_input = 1
+when.text_arg = "disk.sync"
+then.ok = false
+then.error_code = "40206"
+then.category = "limit_exceeded"
+then.bool_output = true
