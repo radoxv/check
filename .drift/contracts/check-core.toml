@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "check-core"
-intent = "Verify reproducible Seed derivation and hex wire round-trip, fail-closed zero-value and unset-algorithm errors, error-atomic full-span sampling, strict well-founded shrinking, property falsification preserving exact failure codes, and state-aware model shrinking with vacuous-transition rejection in root module check."
+intent = "Verify reproducible Seed derivation and hex wire round-trip, fail-closed zero-value and unset-algorithm errors, error-atomic full-span sampling, strict well-founded shrinking, property falsification preserving exact failure codes, state-aware model shrinking with vacuous-transition rejection, and deterministic exhaustive small-alphabet sequence, pair, and chunk-split verification with overflow guards and direct index replay in root module check."
 
 [use]
 profile = "check-api@1"
@@ -119,6 +119,67 @@ then.ok = true
 then.error_code = ""
 then.status = "vacuous_transitions"
 then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.exhaustive-config-duplicates-and-overflow-rejected]
+at = ["unit"]
+writes = []
+when.operation = "exhaustive_fail_closed"
+when.int_input = 2
+when.int_arg = 64
+then.ok = false
+then.error_code = "40006"
+then.category = "limit_exceeded"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.exhaustive-seq-minimal-counterexample-and-decode]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "exhaustive_seq_minimal"
+when.text_arg = "abc"
+when.int_input = 0
+when.int_arg = 4
+when.int_limit = 731
+then.ok = true
+then.error_code = ""
+then.status = "falsified"
+then.text_output = "ba"
+then.int_output = 121
+then.int_secondary = 7
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.exhaustive-pairs-total-len-minimal-and-budget]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "exhaustive_pairs_minimal"
+when.text_arg = "ab"
+when.int_input = 3
+when.int_arg = 10
+then.ok = true
+then.error_code = ""
+then.status = "falsified"
+then.text_output = "a|b"
+then.int_output = 225
+then.int_secondary = 10
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.exhaustive-chunk-splits-minimal-cuts-and-all-discarded]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "exhaustive_chunk_splits"
+when.text_arg = "ab\\cd"
+when.int_input = 0
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.status = "falsified"
+then.int_output = 11
+then.int_secondary = 3
+then.witness_ids = [3]
 then.bool_output = true
 then.bool_secondary = true
 

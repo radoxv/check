@@ -680,3 +680,879 @@ fn test_model_shrink_and_vacuous_laws() {
 	}
 	assert tr3.inits == tr3.destroys
 }
+
+// --- Exhaustive combinators: independent recursive oracles & differential laws ---
+
+fn oracle_rec_seqs(alphabet []u8, target_len int, mut prefix []u8, depth int, mut out [][]u8) {
+	if depth == target_len {
+		mut copy := []u8{}
+		if target_len > 0 {
+			copy = []u8{len: target_len}
+			for i in 0 .. target_len {
+				copy[i] = prefix[i]
+			}
+		}
+		out << copy
+		return
+	}
+	for sym in alphabet {
+		prefix[depth] = sym
+		oracle_rec_seqs(alphabet, target_len, mut prefix, depth + 1, mut out)
+	}
+}
+
+fn oracle_all_seqs(alphabet []u8, min_len int, max_len int, cap_hint int) [][]u8 {
+	mut out := [][]u8{cap: cap_hint}
+	mut prefix := if max_len > 0 { []u8{len: max_len} } else { []u8{} }
+	defer {
+		if prefix.cap > 0 {
+			unsafe { prefix.free() }
+		}
+	}
+	for l := min_len; l <= max_len; l++ {
+		oracle_rec_seqs(alphabet, l, mut prefix, 0, mut out)
+	}
+	return out
+}
+
+fn free_nested_u8(mut list [][]u8) {
+	for i in 0 .. list.len {
+		if list[i].cap > 0 {
+			unsafe { list[i].free() }
+		}
+	}
+	if list.cap > 0 {
+		unsafe { list.free() }
+	}
+	list = [][]u8{}
+}
+
+struct SeqCompareCtx {
+	expected [][]u8
+mut:
+	idx     int
+	matched bool
+}
+
+fn law_seq_compare_cb(seq []u8, ud voidptr) Verdict {
+	mut ctx := unsafe { &SeqCompareCtx(ud) }
+	if ctx.idx >= ctx.expected.len || seq.len != ctx.expected[ctx.idx].len {
+		ctx.matched = false
+		return verdict_fail(1)
+	}
+	for i in 0 .. seq.len {
+		if seq[i] != ctx.expected[ctx.idx][i] {
+			ctx.matched = false
+			return verdict_fail(2)
+		}
+	}
+	ctx.idx++
+	return verdict_pass()
+}
+
+struct MultiFaultSeqCtx {
+	target_a []u8
+	target_b []u8
+}
+
+fn slice_eq_u8(a []u8, b []u8) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn law_seq_multi_fault_cb(seq []u8, ud voidptr) Verdict {
+	ctx := unsafe { &MultiFaultSeqCtx(ud) }
+	if slice_eq_u8(seq, ctx.target_a) {
+		return verdict_fail(811)
+	}
+	if slice_eq_u8(seq, ctx.target_b) {
+		return verdict_fail(812)
+	}
+	return verdict_pass()
+}
+
+fn test_exhaustive_seq_recursive_oracle_and_decode_bijection_law() {
+	// Test |A| = 1, 2, 3, 4 with both min_len == 0 and min_len > 0.
+	alpha1 := [u8(`x`)]
+	alpha2 := [u8(`a`), u8(`b`)]
+	alpha3 := [u8(`a`), u8(`b`), u8(`c`)]
+	alpha4 := [u8(`0`), u8(`1`), u8(`2`), u8(`3`)]
+	defer {
+		unsafe {
+			alpha1.free()
+			alpha2.free()
+			alpha3.free()
+			alpha4.free()
+		}
+	}
+
+	min_lens := [0, 0, 1, 0]!
+	max_lens := [4, 5, 4, 3]!
+	closed_totals := [u64(5), u64(63), u64(120), u64(85)]!
+
+	for case_i in 0 .. 4 {
+		alpha := match case_i {
+			0 { alpha1 }
+			1 { alpha2 }
+			2 { alpha3 }
+			else { alpha4 }
+		}
+		min_l := min_lens[case_i]
+		max_l := max_lens[case_i]
+		expected_total := closed_totals[case_i]
+		assert (count_exhaustive_seqs(alpha.len, min_l, max_l) or { panic('count') }) == expected_total
+
+		mut expected := oracle_all_seqs(alpha, min_l, max_l, int(expected_total))
+		assert u64(expected.len) == expected_total
+
+		cfg := ExhaustiveSeqConfig{
+			min_len:       min_l
+			max_len:       max_l
+			max_cases:     expected_total
+			budget_policy: .require_complete
+		}
+		mut cmp_ctx := SeqCompareCtx{
+			expected: expected
+			idx:      0
+			matched:  true
+		}
+		mut rep := run_exhaustive_seq[u8](cfg, alpha, law_seq_compare_cb, &cmp_ctx) or {
+			free_nested_u8(mut expected)
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert rep.status == .passed && rep.passed && rep.cases_run == expected_total
+		assert cmp_ctx.matched && cmp_ctx.idx == expected.len
+		rep.destroy()
+
+		// Bijection check: decode_exhaustive_seq_into matches every single index 0..total-1.
+		mut dec_buf := if max_l > 0 { []u8{len: max_l} } else { []u8{} }
+		for idx := u64(0); idx < expected_total; idx++ {
+			dec_len := decode_exhaustive_seq_into[u8](cfg, alpha, idx, mut dec_buf) or {
+				if dec_buf.cap > 0 {
+					unsafe { dec_buf.free() }
+				}
+				free_nested_u8(mut expected)
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			exp_seq := expected[int(idx)]
+			assert dec_len == exp_seq.len
+			for k in 0 .. dec_len {
+				assert dec_buf[k] == exp_seq[k]
+			}
+		}
+		if dec_buf.cap > 0 {
+			unsafe { dec_buf.free() }
+		}
+
+		// Exact-mutant injection: when two targets fail, shortest/lex-earliest MUST be returned.
+		probe_indices := [0, 1, expected.len / 2, expected.len - 1]!
+		for p_idx in probe_indices {
+			later_idx := if expected.len - p_idx > 2 { p_idx + 2 } else { expected.len - 1 }
+			mf_ctx := MultiFaultSeqCtx{
+				target_a: expected[p_idx]
+				target_b: expected[later_idx]
+			}
+			mut frep := run_exhaustive_seq[u8](cfg, alpha, law_seq_multi_fault_cb, voidptr(&mf_ctx)) or {
+				free_nested_u8(mut expected)
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert frep.status == .falsified && !frep.passed && frep.has_counterexample
+			assert frep.failing_case_index == u64(p_idx)
+			assert frep.cases_run == u64(p_idx) + 1
+			assert frep.failure_code == 811
+			assert slice_eq_u8(frep.counterexample, expected[p_idx])
+			frep.destroy()
+		}
+		free_nested_u8(mut expected)
+	}
+}
+
+struct PairRecord {
+mut:
+	a []u8
+	b []u8
+}
+
+fn free_pair_records(mut list []PairRecord) {
+	for i in 0 .. list.len {
+		if list[i].a.cap > 0 {
+			unsafe { list[i].a.free() }
+		}
+		if list[i].b.cap > 0 {
+			unsafe { list[i].b.free() }
+		}
+	}
+	if list.cap > 0 {
+		unsafe { list.free() }
+	}
+	list = []PairRecord{}
+}
+
+fn clone_u8_slice(src []u8) []u8 {
+	if src.len == 0 {
+		return []u8{}
+	}
+	mut dst := []u8{len: src.len}
+	for i in 0 .. src.len {
+		dst[i] = src[i]
+	}
+	return dst
+}
+
+struct PairCollectCtx {
+mut:
+	records []PairRecord
+}
+
+fn law_pair_collect_cb(a []u8, b []u8, ud voidptr) Verdict {
+	mut ctx := unsafe { &PairCollectCtx(ud) }
+	ctx.records << PairRecord{
+		a: clone_u8_slice(a)
+		b: clone_u8_slice(b)
+	}
+	return verdict_pass()
+}
+
+// Independent full 2-row Wagner-Fischer DP oracle for unit-cost Levenshtein distance.
+fn oracle_levenshtein_dp(a []u8, b []u8) int {
+	if a.len == 0 {
+		return b.len
+	}
+	if b.len == 0 {
+		return a.len
+	}
+	mut prev := []int{len: b.len + 1}
+	mut curr := []int{len: b.len + 1}
+	defer {
+		unsafe {
+			prev.free()
+			curr.free()
+		}
+	}
+	for j := 0; j <= b.len; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= a.len; i++ {
+		curr[0] = i
+		for j := 1; j <= b.len; j++ {
+			sub := prev[j - 1] + if a[i - 1] == b[j - 1] { 0 } else { 1 }
+			del := prev[j] + 1
+			ins := curr[j - 1] + 1
+			mut best := sub
+			if del < best {
+				best = del
+			}
+			if ins < best {
+				best = ins
+			}
+			curr[j] = best
+		}
+		for j := 0; j <= b.len; j++ {
+			prev[j] = curr[j]
+		}
+	}
+	return prev[b.len]
+}
+
+// Deliberately buggy affix-trimmer: trims suffix against full len without respecting prefix overlap.
+fn buggy_overlap_affix_levenshtein(a []u8, b []u8) int {
+	min_l := if a.len < b.len { a.len } else { b.len }
+	mut p := 0
+	for p < min_l && a[p] == b[p] {
+		p++
+	}
+	mut s := 0
+	for s < min_l && a[a.len - 1 - s] == b[b.len - 1 - s] {
+		s++
+	}
+	// Bug: when p + s > min_l (e.g. "a" vs "aba": p=1, s=1, min_l=1), clamps wrongly to 0!
+	if p + s > min_l {
+		return 0
+	}
+	return oracle_levenshtein_dp(a[p..a.len - s], b[p..b.len - s])
+}
+
+fn law_diff_buggy_levenshtein_cb(a []u8, b []u8, _ voidptr) Verdict {
+	expected := oracle_levenshtein_dp(a, b)
+	actual := buggy_overlap_affix_levenshtein(a, b)
+	if actual != expected {
+		return verdict_fail(820)
+	}
+	return verdict_pass()
+}
+
+fn oracle_pairs_by_total_len(alpha []u8, min_a int, max_a int, min_b int, max_b int, cap_hint int) []PairRecord {
+	mut out := []PairRecord{cap: cap_hint}
+	for total_l := min_a + min_b; total_l <= max_a + max_b; total_l++ {
+		for la := min_a; la <= max_a; la++ {
+			lb := total_l - la
+			if lb < min_b || lb > max_b {
+				continue
+			}
+			mut sa_list := oracle_all_seqs(alpha, la, la, 64)
+			mut sb_list := oracle_all_seqs(alpha, lb, lb, 64)
+			for sa in sa_list {
+				for sb in sb_list {
+					out << PairRecord{
+						a: clone_u8_slice(sa)
+						b: clone_u8_slice(sb)
+					}
+				}
+			}
+			free_nested_u8(mut sa_list)
+			free_nested_u8(mut sb_list)
+		}
+	}
+	return out
+}
+
+fn test_exhaustive_pairs_oracle_and_both_orders_law() {
+	alpha := [u8(`a`), u8(`b`)]
+	alpha1 := [u8(`z`)]
+	alpha3 := [u8(`a`), u8(`b`), u8(`c`)]
+	defer {
+		unsafe {
+			alpha.free()
+			alpha1.free()
+			alpha3.free()
+		}
+	}
+	// Asymmetric bounds: len_a in 0..2 (7 seqs), len_b in 1..3 (14 seqs) -> 98 pairs.
+	cfg_total := ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     1
+		max_len_b:     3
+		max_cases:     98
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	cfg_prod := ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     1
+		max_len_b:     3
+		max_cases:     98
+		budget_policy: .require_complete
+		order:         .by_first_then_second
+	}
+	assert (count_exhaustive_pairs(2, 0, 2, 1, 3) or { panic('pair count') }) == u64(98)
+
+	// 1. Verify .by_total_len element-for-element against independent recursive Cartesian oracle
+	// across |A|=2 asymmetric (98 pairs), |A|=1 (12 pairs), and |A|=3 (169 pairs), plus decode bijection.
+	mut exp_t := oracle_pairs_by_total_len(alpha, 0, 2, 1, 3, 98)
+	assert exp_t.len == 98
+	mut col_t := PairCollectCtx{
+		records: []PairRecord{cap: 98}
+	}
+	mut rep_t := run_exhaustive_pairs[u8](cfg_total, alpha, law_pair_collect_cb, &col_t) or {
+		free_pair_records(mut exp_t)
+		free_pair_records(mut col_t.records)
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_t.destroy()
+	}
+	assert rep_t.status == .passed && rep_t.cases_run == 98 && col_t.records.len == 98
+	mut dec_a := []u8{len: 3}
+	mut dec_b := []u8{len: 3}
+	defer {
+		unsafe {
+			dec_a.free()
+			dec_b.free()
+		}
+	}
+	for i := 0; i < exp_t.len; i++ {
+		assert slice_eq_u8(col_t.records[i].a, exp_t[i].a)
+		assert slice_eq_u8(col_t.records[i].b, exp_t[i].b)
+		lens := decode_exhaustive_pair_into[u8](cfg_total, alpha, u64(i), mut dec_a, mut dec_b) or {
+			free_pair_records(mut exp_t)
+			free_pair_records(mut col_t.records)
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert lens.len_a == exp_t[i].a.len && lens.len_b == exp_t[i].b.len
+		assert slice_eq_u8(dec_a[..lens.len_a], exp_t[i].a)
+		assert slice_eq_u8(dec_b[..lens.len_b], exp_t[i].b)
+	}
+	free_pair_records(mut exp_t)
+	free_pair_records(mut col_t.records)
+
+	// |A|=1 (0..2 x 0..3 -> 12 pairs) and |A|=3 (0..2 x 0..2 -> 169 pairs) under .by_total_len.
+	cfg_a1 := ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     3
+		max_cases:     12
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	mut exp_a1 := oracle_pairs_by_total_len(alpha1, 0, 2, 0, 3, 12)
+	mut col_a1 := PairCollectCtx{
+		records: []PairRecord{cap: 12}
+	}
+	mut rep_a1 := run_exhaustive_pairs[u8](cfg_a1, alpha1, law_pair_collect_cb, &col_a1) or {
+		free_pair_records(mut exp_a1)
+		free_pair_records(mut col_a1.records)
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_a1.destroy()
+	}
+	assert rep_a1.passed && col_a1.records.len == exp_a1.len && exp_a1.len == 12
+	for i := 0; i < exp_a1.len; i++ {
+		assert slice_eq_u8(col_a1.records[i].a, exp_a1[i].a)
+		assert slice_eq_u8(col_a1.records[i].b, exp_a1[i].b)
+		lens := decode_exhaustive_pair_into[u8](cfg_a1, alpha1, u64(i), mut dec_a, mut dec_b) or {
+			free_pair_records(mut exp_a1)
+			free_pair_records(mut col_a1.records)
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert slice_eq_u8(dec_a[..lens.len_a], exp_a1[i].a)
+		assert slice_eq_u8(dec_b[..lens.len_b], exp_a1[i].b)
+	}
+	free_pair_records(mut exp_a1)
+	free_pair_records(mut col_a1.records)
+
+	cfg_a3 := ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     2
+		max_cases:     169
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	mut exp_a3 := oracle_pairs_by_total_len(alpha3, 0, 2, 0, 2, 169)
+	mut col_a3 := PairCollectCtx{
+		records: []PairRecord{cap: 169}
+	}
+	mut rep_a3 := run_exhaustive_pairs[u8](cfg_a3, alpha3, law_pair_collect_cb, &col_a3) or {
+		free_pair_records(mut exp_a3)
+		free_pair_records(mut col_a3.records)
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_a3.destroy()
+	}
+	assert rep_a3.passed && col_a3.records.len == exp_a3.len && exp_a3.len == 169
+	for i := 0; i < exp_a3.len; i++ {
+		assert slice_eq_u8(col_a3.records[i].a, exp_a3[i].a)
+		assert slice_eq_u8(col_a3.records[i].b, exp_a3[i].b)
+		lens := decode_exhaustive_pair_into[u8](cfg_a3, alpha3, u64(i), mut dec_a, mut dec_b) or {
+			free_pair_records(mut exp_a3)
+			free_pair_records(mut col_a3.records)
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert slice_eq_u8(dec_a[..lens.len_a], exp_a3[i].a)
+		assert slice_eq_u8(dec_b[..lens.len_b], exp_a3[i].b)
+	}
+	free_pair_records(mut exp_a3)
+	free_pair_records(mut col_a3.records)
+
+	// 2. Verify .by_first_then_second against Cartesian product of independent recursive sequences.
+	mut seqs_a := oracle_all_seqs(alpha, 0, 2, 7)
+	mut seqs_b := oracle_all_seqs(alpha, 1, 3, 14)
+	mut col_p := PairCollectCtx{
+		records: []PairRecord{cap: 98}
+	}
+	mut rep_p := run_exhaustive_pairs[u8](cfg_prod, alpha, law_pair_collect_cb, &col_p) or {
+		free_nested_u8(mut seqs_a)
+		free_nested_u8(mut seqs_b)
+		free_pair_records(mut col_p.records)
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_p.destroy()
+	}
+	assert rep_p.status == .passed && col_p.records.len == 98
+	mut k := 0
+	for sa in seqs_a {
+		for sb in seqs_b {
+			assert slice_eq_u8(col_p.records[k].a, sa)
+			assert slice_eq_u8(col_p.records[k].b, sb)
+			lens := decode_exhaustive_pair_into[u8](cfg_prod, alpha, u64(k), mut dec_a, mut dec_b) or {
+				free_nested_u8(mut seqs_a)
+				free_nested_u8(mut seqs_b)
+				free_pair_records(mut col_p.records)
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert slice_eq_u8(dec_a[..lens.len_a], sa)
+			assert slice_eq_u8(dec_b[..lens.len_b], sb)
+			k++
+		}
+	}
+	free_nested_u8(mut seqs_a)
+	free_nested_u8(mut seqs_b)
+	free_pair_records(mut col_p.records)
+
+	// 3. Differential oracle against buggy overlapping affix-trimmer finds minimal ("a", "aa") (total len 3!).
+	// "a" vs "aa": p=1, s=1, min_l=1 -> p+s=2 > 1 -> buggy returns 0 instead of 1!
+	mut diff_rep := run_exhaustive_pairs[u8](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     4
+		min_len_b:     0
+		max_len_b:     4
+		max_cases:     2000
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}, alpha, law_diff_buggy_levenshtein_cb, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		diff_rep.destroy()
+	}
+	assert diff_rep.status == .falsified && diff_rep.failure_code == 820
+	assert diff_rep.counterexample_a.len == 1 && diff_rep.counterexample_b.len == 2
+	assert diff_rep.counterexample_a[0] == u8(`a`)
+	assert diff_rep.counterexample_b[0] == u8(`a`) && diff_rep.counterexample_b[1] == u8(`a`)
+	// Verify direct replay of failing_case_index reproduces the exact minimal counterexample.
+	mut replay_a := []u8{len: 4}
+	mut replay_b := []u8{len: 4}
+	defer {
+		unsafe {
+			replay_a.free()
+			replay_b.free()
+		}
+	}
+	rlens := decode_exhaustive_pair_into[u8](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     4
+		min_len_b:     0
+		max_len_b:     4
+		max_cases:     2000
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}, alpha, diff_rep.failing_case_index, mut replay_a, mut replay_b) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert slice_eq_u8(replay_a[..rlens.len_a], diff_rep.counterexample_a)
+	assert slice_eq_u8(replay_b[..rlens.len_b], diff_rep.counterexample_b)
+}
+
+fn oracle_rec_cuts(input_len int, target_k int, allow_empty bool, start_pos int, depth int, mut cur []int, mut out [][]int) {
+	if depth == target_k {
+		mut copy := []int{}
+		if target_k > 0 {
+			copy = []int{len: target_k}
+			for i in 0 .. target_k {
+				copy[i] = cur[i]
+			}
+		}
+		out << copy
+		return
+	}
+	if allow_empty {
+		for pos := start_pos; pos <= input_len; pos++ {
+			cur[depth] = pos
+			oracle_rec_cuts(input_len, target_k, true, pos, depth + 1, mut cur, mut out)
+		}
+	} else {
+		rem := target_k - 1 - depth
+		max_pos := input_len - 1 - rem
+		for pos := start_pos; pos <= max_pos; pos++ {
+			cur[depth] = pos
+			oracle_rec_cuts(input_len, target_k, false, pos + 1, depth + 1, mut cur, mut out)
+		}
+	}
+}
+
+fn free_nested_int(mut list [][]int) {
+	for i in 0 .. list.len {
+		if list[i].cap > 0 {
+			unsafe { list[i].free() }
+		}
+	}
+	if list.cap > 0 {
+		unsafe { list.free() }
+	}
+	list = [][]int{}
+}
+
+struct CutsCompareCtx {
+	expected [][]int
+mut:
+	idx     int
+	matched bool
+}
+
+fn law_cuts_compare_cb(_ []u8, cuts []int, ud voidptr) Verdict {
+	mut ctx := unsafe { &CutsCompareCtx(ud) }
+	if ctx.idx >= ctx.expected.len || cuts.len != ctx.expected[ctx.idx].len {
+		ctx.matched = false
+		return verdict_fail(1)
+	}
+	for i in 0 .. cuts.len {
+		if cuts[i] != ctx.expected[ctx.idx][i] {
+			ctx.matched = false
+			return verdict_fail(2)
+		}
+	}
+	ctx.idx++
+	return verdict_pass()
+}
+
+// Streaming escape-pair counter: counts escaped 'x' after '\' in one shot vs chunked with a planted bug.
+fn oracle_count_escaped_x(input []u8) int {
+	mut count := 0
+	mut escaped := false
+	for b in input {
+		if escaped {
+			if b == u8(`x`) {
+				count++
+			}
+			escaped = false
+		} else if b == u8(`\\`) {
+			escaped = true
+		}
+	}
+	return count
+}
+
+// Planted streaming bug: forgets escape carry across chunk boundaries!
+fn buggy_chunked_count_escaped_x(input []u8, cuts []int) int {
+	mut total := 0
+	mut start := 0
+	for c in cuts {
+		total += oracle_count_escaped_x(input[start..c])
+		start = c
+	}
+	total += oracle_count_escaped_x(input[start..])
+	return total
+}
+
+fn law_diff_chunk_escape_cb(input []u8, cuts []int, ud voidptr) Verdict {
+	expected := unsafe { *(&int(ud)) }
+	actual := buggy_chunked_count_escaped_x(input, cuts)
+	if actual != expected {
+		return verdict_fail(830)
+	}
+	return verdict_pass()
+}
+
+// Synthetic 64-bit bit-mask matcher with a planted bug at length == 64 (bit 63 shift/mask error).
+fn oracle_has_all_a(seq []u8) bool {
+	for b in seq {
+		if b != u8(`a`) {
+			return false
+		}
+	}
+	return true
+}
+
+fn buggy_bit63_all_a(seq []u8) bool {
+	if seq.len == 64 {
+		// Planted boundary defect invisible to any exhaustive suite restricted to len <= 8.
+		return false
+	}
+	return oracle_has_all_a(seq)
+}
+
+fn law_bit63_diff_cb(seq []u8, _ voidptr) Verdict {
+	if buggy_bit63_all_a(seq) != oracle_has_all_a(seq) {
+		return verdict_fail(840)
+	}
+	return verdict_pass()
+}
+
+fn test_exhaustive_chunk_splits_oracle_and_word_boundary_suite_law() {
+	// 1. Recursive combination/composition oracle across both policies and input_len 0..5.
+	policies := [ChunkSplitPolicy.non_empty_chunks, .allow_empty_chunks]!
+	for pol in policies {
+		for n := 0; n <= 5; n++ {
+			mut data := if n > 0 { []u8{len: n, init: u8(`a`)} } else { []u8{} }
+			max_c := 3
+			total := count_exhaustive_chunk_splits(n, 0, max_c, pol) or {
+				if data.cap > 0 {
+					unsafe { data.free() }
+				}
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			mut expected := [][]int{cap: int(total)}
+			mut cur := []int{len: max_c}
+			for k := 0; k <= max_c; k++ {
+				if k == 0 {
+					expected << []int{}
+				} else if pol == .allow_empty_chunks {
+					oracle_rec_cuts(n, k, true, 0, 0, mut cur, mut expected)
+				} else if n >= 2 && k <= n - 1 {
+					oracle_rec_cuts(n, k, false, 1, 0, mut cur, mut expected)
+				}
+			}
+			unsafe { cur.free() }
+			assert u64(expected.len) == total
+
+			cfg := ExhaustiveChunkSplitConfig{
+				min_cuts:      0
+				max_cuts:      max_c
+				max_cases:     total
+				budget_policy: .require_complete
+				split_policy:  pol
+			}
+			mut cmp := CutsCompareCtx{
+				expected: expected
+				idx:      0
+				matched:  true
+			}
+			mut rep := run_exhaustive_chunk_splits[u8](cfg, data, law_cuts_compare_cb, &cmp) or {
+				if data.cap > 0 {
+					unsafe { data.free() }
+				}
+				free_nested_int(mut expected)
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert rep.status == .passed && rep.cases_run == total && cmp.matched
+				&& cmp.idx == expected.len
+			rep.destroy()
+
+			// Decode bijection for every case_index.
+			mut dec_cuts := []int{len: max_c}
+			for idx := u64(0); idx < total; idx++ {
+				dk := decode_exhaustive_chunk_split_into(cfg, n, idx, mut dec_cuts) or {
+					unsafe { dec_cuts.free() }
+					if data.cap > 0 {
+						unsafe { data.free() }
+					}
+					free_nested_int(mut expected)
+					errors.destroy_error(err)
+					assert false
+					return
+				}
+				exp_c := expected[int(idx)]
+				assert dk == exp_c.len
+				for j in 0 .. dk {
+					assert dec_cuts[j] == exp_c[j]
+				}
+			}
+			unsafe { dec_cuts.free() }
+			if data.cap > 0 {
+				unsafe { data.free() }
+			}
+			free_nested_int(mut expected)
+		}
+	}
+
+	// 2. Streaming chunk-cut differential test across 129-byte word-boundary payload (escape at 63/64 and 127/128).
+	mut payload := []u8{len: 129, init: u8(`a`)}
+	defer {
+		unsafe { payload.free() }
+	}
+	payload[63] = u8(`\\`)
+	payload[64] = u8(`x`)
+	payload[127] = u8(`\\`)
+	payload[128] = u8(`x`)
+	expected_esc := oracle_count_escaped_x(payload)
+	assert expected_esc == 2
+
+	chunk_cfg := ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      1
+		max_cases:     256
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}
+	mut crep := run_exhaustive_chunk_splits[u8](chunk_cfg, payload, law_diff_chunk_escape_cb,
+		voidptr(&expected_esc)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		crep.destroy()
+	}
+	assert crep.status == .falsified && crep.failure_code == 830
+	assert crep.failing_cuts.len == 1 && crep.failing_cuts[0] == 64
+	assert crep.failing_case_index == 64 // 0: [], 1..63: [1]..[63], 64: [64]
+
+	// 3. Word-boundary epistemic law: short exhaustive len<=6 passes, targeted 63/64/65 & 127/128/129 catches bit-63 defect.
+	alpha2 := [u8(`a`), u8(`b`)]
+	alpha1 := [u8(`a`)]
+	defer {
+		unsafe {
+			alpha2.free()
+			alpha1.free()
+		}
+	}
+	mut short_rep := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       6
+		max_cases:     256
+		budget_policy: .require_complete
+	}, alpha2, law_bit63_diff_cb, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		short_rep.destroy()
+	}
+	assert short_rep.status == .passed && short_rep.cases_run == 127
+
+	mut wb_rep := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       63
+		max_len:       65
+		max_cases:     8
+		budget_policy: .require_complete
+	}, alpha1, law_bit63_diff_cb, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		wb_rep.destroy()
+	}
+	assert wb_rep.status == .falsified && wb_rep.failure_code == 840
+	assert wb_rep.counterexample.len == 64 && wb_rep.failing_case_index == 1
+
+	mut wb128_rep := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       127
+		max_len:       129
+		max_cases:     8
+		budget_policy: .require_complete
+	}, alpha1, law_bit63_diff_cb, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		wb128_rep.destroy()
+	}
+	assert wb128_rep.status == .passed && wb128_rep.cases_run == 3
+}

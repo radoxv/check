@@ -15,8 +15,11 @@ anti-vacuous transition tracking, and command-sequence minimization.
 ## Constants & Error Codes (`40000..40099`)
 
 ```v
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 pub const seed_text_max_len = 49 // e.g. xoshiro256ss_v1:<16-hex>:<16-hex>
+pub const max_exhaustive_alphabet_len = 4096
+pub const max_exhaustive_seq_len = 65536
+pub const max_exhaustive_cuts = 4096
 
 pub const err_invalid_config = 40001       // .invalid_input
 pub const err_uninitialized = 40002        // .invalid_input
@@ -384,8 +387,136 @@ pub fn run_model[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], gen_fn Mod
   cfg.min_accepted_steps`, returns `ModelStatus.vacuous_transitions`
   (`passed == false`).
 
+### 6. Exhaustive Small-Alphabet, Pair & Chunk-Split Verification (`exhaustive.v`)
+
+Deterministic zero-allocation-per-iteration enumerators for differential testing
+against independent oracles over small POD alphabets and streaming chunk cut
+boundaries:
+
+```v
+pub enum ExhaustiveBudgetPolicy {
+	unset
+	require_complete
+	stop_at_budget
+}
+
+pub enum PairOrder {
+	unset
+	by_total_len
+	by_first_then_second
+}
+
+pub enum ChunkSplitPolicy {
+	unset
+	non_empty_chunks
+	allow_empty_chunks
+}
+
+pub enum ExhaustiveStatus {
+	unset
+	passed
+	falsified
+	budget_exhausted
+	all_discarded
+}
+
+pub type ExhaustiveSeqFn[T] = fn (seq []T, user_data voidptr) Verdict
+pub type ExhaustivePairFn[T] = fn (a []T, b []T, user_data voidptr) Verdict
+pub type ExhaustiveChunkSplitFn[T] = fn (input []T, cuts []int, user_data voidptr) Verdict
+
+pub struct PairLengths {
+pub:
+	len_a int
+	len_b int
+}
+
+pub struct ExhaustiveSeqConfig {
+pub:
+	min_len       int
+	max_len       int
+	max_cases     u64
+	budget_policy ExhaustiveBudgetPolicy
+}
+
+pub struct ExhaustivePairConfig {
+pub:
+	min_len_a     int
+	max_len_a     int
+	min_len_b     int
+	max_len_b     int
+	max_cases     u64
+	budget_policy ExhaustiveBudgetPolicy
+	order         PairOrder
+}
+
+pub struct ExhaustiveChunkSplitConfig {
+pub:
+	min_cuts      int
+	max_cuts      int
+	max_cases     u64
+	budget_policy ExhaustiveBudgetPolicy
+	split_policy  ChunkSplitPolicy
+}
+
+pub fn (c ExhaustiveSeqConfig) validate() !
+pub fn (c ExhaustivePairConfig) validate() !
+pub fn (c ExhaustiveChunkSplitConfig) validate() !
+
+pub fn count_exhaustive_seqs(alphabet_len int, min_len int, max_len int) !u64
+pub fn count_exhaustive_pairs(alphabet_len int, min_len_a int, max_len_a int, min_len_b int, max_len_b int) !u64
+pub fn count_exhaustive_chunk_splits(input_len int, min_cuts int, max_cuts int, split_policy ChunkSplitPolicy) !u64
+
+pub fn run_exhaustive_seq[T](cfg ExhaustiveSeqConfig, alphabet []T, prop ExhaustiveSeqFn[T], user_data voidptr) !ExhaustiveSeqReport[T]
+pub fn run_exhaustive_pairs[T](cfg ExhaustivePairConfig, alphabet []T, prop ExhaustivePairFn[T], user_data voidptr) !ExhaustivePairReport[T]
+pub fn run_exhaustive_chunk_splits[T](cfg ExhaustiveChunkSplitConfig, input []T, prop ExhaustiveChunkSplitFn[T], user_data voidptr) !ExhaustiveChunkSplitReport
+
+pub fn decode_exhaustive_seq_into[T](cfg ExhaustiveSeqConfig, alphabet []T, case_index u64, mut out []T) !int
+pub fn decode_exhaustive_pair_into[T](cfg ExhaustivePairConfig, alphabet []T, case_index u64, mut out_a []T, mut out_b []T) !PairLengths
+pub fn decode_exhaustive_chunk_split_into(cfg ExhaustiveChunkSplitConfig, input_len int, case_index u64, mut out_cuts []int) !int
+```
+
+- **Fail-closed validation & overflow safety:** Zero-value configs, `.unset`
+  policies, `max_cases == 0`, nil callbacks, inverted length/cut ranges
+  (`err_invalid_range`), empty alphabets (`err_empty_domain`), duplicate or
+  non-reflexive (`NaN`) alphabet symbols (`err_invalid_input`), lengths above
+  `max_exhaustive_seq_len` (`65536`) or cuts above `max_exhaustive_cuts`
+  (`4096`), and `u64` power/product/binomial overflows (`err_limit_exceeded`)
+  fail closed before running any case. Under `.require_complete`, domains
+  exceeding `max_cases` fail closed with `err_limit_exceeded` before invoking
+  the callback; under `.stop_at_budget`, working scratch is bounded to the
+  prefix reachable within `max_cases` and reaching `max_cases` returns
+  `ExhaustiveStatus.budget_exhausted` (`passed == false`).
+- **Zero-allocation hot path & deterministic first counterexample:** Working
+  symbol/digit/cut buffers are allocated once up front and reused in place via
+  an `O(1)`-amortized lexicographic odometer. The first `.fail` verdict is
+  automatically the shortest lexicographically minimal counterexample for
+  `run_exhaustive_seq`, the shortest combined-length (`len(a) + len(b)`)
+  counterexample for `run_exhaustive_pairs` under `.by_total_len` (or earliest
+  `(a, b)` in product order under `.by_first_then_second`), and the fewest-cut
+  lexicographically minimal split for `run_exhaustive_chunk_splits`. Symbols
+  `T` must be POD value types; only on failure is the counterexample shallow-
+  copied into the report, and `destroy()` frees it idempotently and zeroes the
+  report.
+- **Anti-vacuousness & direct replay:** Returning `Verdict{ status: .unset }`
+  fails closed with `err_invalid_verdict` (`40011`). If every visited case in a
+  complete domain returns `.discard`, the runner returns
+  `ExhaustiveStatus.all_discarded` (`passed == false`). Any valid domain
+  `case_index < total_cases` (including under `.stop_at_budget`) can be
+  reconstructed directly without heap allocation via `decode_exhaustive_*_into`
+  — error-atomic on undersized or overlapping destination buffers, with
+  `O(|A|^2 + L)` cost for sequence/pair decoding (re-validating alphabet
+  uniqueness) and `O(k * log N)` binomial binary search (`O(1)` final slot) for
+  chunk-split decoding.
+- **Word-boundary pairing guidance:** Exhaustive small-alphabet tests over short
+  lengths (e.g., `len <= 8`) cannot by themselves reach 64-bit or 128-bit word
+  boundaries (`63/64/65`, `127/128/129`). Always pair short exhaustive runs with
+  targeted boundary-length suites and chunk-split tests spanning those offsets.
+
 ## Epistemic Limits
 
-Property testing and model-based testing falsify bugs within explicit sample
-and shrink budgets; passing `N` cases does not prove universal correctness or
-replace DRIFT contracts or formal verification.
+Property testing, model-based testing, and bounded exhaustive small-alphabet
+verification falsify bugs within explicit sample, shrink, alphabet, length, and
+cut budgets; passing all enumerated cases over a small alphabet or bounded
+length does not prove universal correctness over arbitrary alphabets or larger
+inputs (such as word boundaries `63/64/65` and `127/128/129`) or replace DRIFT
+contracts or formal verification.

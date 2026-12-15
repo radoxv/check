@@ -76,6 +76,50 @@ fn core_model_step(mut m CoreModel, mut s CoreSut, cmd int, _ voidptr) check.Ste
 
 fn core_model_destroy(_ &CoreModel, _ &CoreSut, _ voidptr) {}
 
+fn drift_ex_seq_pass(_ []u8, ud voidptr) check.Verdict {
+	if ud != unsafe { nil } {
+		mut cnt := unsafe { &int(ud) }
+		unsafe {
+			*cnt += 1
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ex_seq_fail_ba(seq []u8, ud voidptr) check.Verdict {
+	code := unsafe { *(&int(ud)) }
+	for i := 0; i + 1 < seq.len; i++ {
+		if seq[i] == u8(`b`) && seq[i + 1] == u8(`a`) {
+			return check.verdict_fail(code)
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ex_pair_pass(_ []u8, _ []u8, _ voidptr) check.Verdict {
+	return check.verdict_pass()
+}
+
+fn drift_ex_pair_fail_diff_first(a []u8, b []u8, _ voidptr) check.Verdict {
+	if a.len >= 1 && b.len >= 1 && a[0] != b[0] {
+		return check.verdict_fail(732)
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ex_chunk_fail_at_3(_ []u8, cuts []int, _ voidptr) check.Verdict {
+	for c in cuts {
+		if c == 3 {
+			return check.verdict_fail(733)
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ex_chunk_discard_all(_ []u8, _ []int, _ voidptr) check.Verdict {
+	return check.verdict_discard()
+}
+
 fn u64_dist_i64(a i64, b i64) u64 {
 	return if a > b { u64(a) - u64(b) } else { u64(b) - u64(a) }
 }
@@ -97,8 +141,39 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut hex_out := ''
 	mut witness_ids := []json2.Any{}
 	mut observed_writes := []string{}
+	mut writes_transferred := false
 	mut state_before := ''
 	mut state_after := ''
+	mut out_before := ''
+	mut out_after := ''
+	defer {
+		unsafe {
+			if err_code != '' {
+				err_code.free()
+			}
+			if text_out != '' {
+				text_out.free()
+			}
+			if state_before != '' {
+				state_before.free()
+			}
+			if state_after != '' {
+				state_after.free()
+			}
+			if out_before != '' {
+				out_before.free()
+			}
+			if out_after != '' {
+				out_after.free()
+			}
+			if witness_ids.cap > 0 {
+				witness_ids.free()
+			}
+			if !writes_transferred && observed_writes.cap > 0 {
+				observed_writes.free()
+			}
+		}
+	}
 
 	match op {
 		'seed_roundtrip_split' {
@@ -329,42 +404,306 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			bool_sec = !rep_v.passed && rep_v.accepted_steps == 0
 			observed_writes = ['state']
 		}
+		'exhaustive_fail_closed' {
+			alpha_len := int(ctx.when_int(case_id, 'int_input')!)
+			max_l := int(ctx.when_int(case_id, 'int_arg')!)
+			mut zero_ok := false
+			if _ := (check.ExhaustiveSeqConfig{}).validate() {
+			} else {
+				zero_ok = errors.code_of(err) == check.err_invalid_config
+				errors.destroy_error(err)
+			}
+			valid_cfg := check.ExhaustiveSeqConfig{
+				min_len:       0
+				max_len:       2
+				max_cases:     16
+				budget_policy: .require_complete
+			}
+			mut empty_ok := false
+			empty_a := []u8{}
+			if _ := check.run_exhaustive_seq[u8](valid_cfg, empty_a, drift_ex_seq_pass,
+				unsafe { nil }) {
+			} else {
+				empty_ok = errors.code_of(err) == check.err_empty_domain
+				errors.destroy_error(err)
+			}
+			mut dup_ok := false
+			dup_a := [u8(`a`), u8(`b`), u8(`a`)]
+			ab_a := [u8(`a`), u8(`b`)]
+			mut tiny := []u8{len: 1, init: u8(0xa5)}
+			defer {
+				unsafe {
+					dup_a.free()
+					ab_a.free()
+					tiny.free()
+				}
+			}
+			if _ := check.run_exhaustive_seq[u8](valid_cfg, dup_a, drift_ex_seq_pass,
+				unsafe { nil }) {
+			} else {
+				dup_ok = errors.code_of(err) == check.err_invalid_input
+				errors.destroy_error(err)
+			}
+			mut calls := 0
+			state_before = '${calls}'
+			mut cap_ok := false
+			if _ := check.run_exhaustive_seq[u8](check.ExhaustiveSeqConfig{
+				min_len:       0
+				max_len:       3
+				max_cases:     14
+				budget_policy: .require_complete
+			}, ab_a, drift_ex_seq_pass, &calls) {
+			} else {
+				cap_ok = errors.code_of(err) == check.err_limit_exceeded && calls == 0
+				errors.destroy_error(err)
+			}
+			state_after = '${calls}'
+			out_before = '${tiny[0]:02x}'
+			mut atomic_ok := false
+			if _ := check.decode_exhaustive_seq_into[u8](valid_cfg, ab_a, 3, mut tiny) {
+			} else {
+				atomic_ok = errors.code_of(err) == check.err_buffer_too_small
+					&& tiny[0] == u8(0xa5)
+				errors.destroy_error(err)
+			}
+			out_after = '${tiny[0]:02x}'
+			bool_out = zero_ok && empty_ok && dup_ok && cap_ok
+			bool_sec = atomic_ok
+			if _ := check.count_exhaustive_seqs(alpha_len, 0, max_l) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'exhaustive_seq_minimal' {
+			alpha_str := ctx.when_str(case_id, 'text_arg')!
+			min_l := int(ctx.when_int(case_id, 'int_input')!)
+			max_l := int(ctx.when_int(case_id, 'int_arg')!)
+			fail_code := int(ctx.when_int(case_id, 'int_limit')!)
+			mut alpha := []u8{len: alpha_str.len}
+			for i in 0 .. alpha_str.len {
+				alpha[i] = alpha_str[i]
+			}
+			mut dec := []u8{len: max_l}
+			defer {
+				unsafe {
+					alpha.free()
+					dec.free()
+				}
+			}
+			cfg := check.ExhaustiveSeqConfig{
+				min_len:       min_l
+				max_len:       max_l
+				max_cases:     512
+				budget_policy: .require_complete
+			}
+			mut rep := check.run_exhaustive_seq[u8](cfg, alpha, drift_ex_seq_fail_ba,
+				voidptr(&fail_code))!
+			defer {
+				rep.destroy()
+			}
+			mut rep_pass := check.run_exhaustive_seq[u8](cfg, alpha, drift_ex_seq_pass,
+				unsafe { nil })!
+			defer {
+				rep_pass.destroy()
+			}
+			dec_n := check.decode_exhaustive_seq_into[u8](cfg, alpha, rep.failing_case_index, mut
+				dec)!
+			mut dec_match := dec_n == rep.counterexample.len
+			if dec_match {
+				for i in 0 .. dec_n {
+					if dec[i] != rep.counterexample[i] {
+						dec_match = false
+					}
+				}
+			}
+			status = rep.status.str()
+			text_out = rep.counterexample.bytestr()
+			int_out = i64(rep.total_cases)
+			int_sec = i64(rep.failing_case_index)
+			bool_out = !rep.passed && rep.has_counterexample && rep.cases_run == 8
+				&& rep.failure_code == fail_code && dec_match
+			bool_sec = rep_pass.passed && rep_pass.cases_run == rep.total_cases
+			observed_writes = ['state', 'out']
+		}
+		'exhaustive_pairs_minimal' {
+			alpha_str := ctx.when_str(case_id, 'text_arg')!
+			max_l := int(ctx.when_int(case_id, 'int_input')!)
+			bud := u64(ctx.when_int(case_id, 'int_arg')!)
+			mut alpha := []u8{len: alpha_str.len}
+			for i in 0 .. alpha_str.len {
+				alpha[i] = alpha_str[i]
+			}
+			mut dec_a := []u8{len: max_l}
+			mut dec_b := []u8{len: max_l}
+			defer {
+				unsafe {
+					alpha.free()
+					dec_a.free()
+					dec_b.free()
+				}
+			}
+			cfg := check.ExhaustivePairConfig{
+				min_len_a:     0
+				max_len_a:     max_l
+				min_len_b:     0
+				max_len_b:     max_l
+				max_cases:     512
+				budget_policy: .require_complete
+				order:         .by_total_len
+			}
+			mut rep := check.run_exhaustive_pairs[u8](cfg, alpha, drift_ex_pair_fail_diff_first,
+				unsafe { nil })!
+			defer {
+				rep.destroy()
+			}
+			lens := check.decode_exhaustive_pair_into[u8](cfg, alpha, rep.failing_case_index, mut
+				dec_a, mut dec_b)!
+			mut dec_ok := lens.len_a == rep.counterexample_a.len
+				&& lens.len_b == rep.counterexample_b.len
+			if dec_ok {
+				for i in 0 .. lens.len_a {
+					if dec_a[i] != rep.counterexample_a[i] {
+						dec_ok = false
+					}
+				}
+				for i in 0 .. lens.len_b {
+					if dec_b[i] != rep.counterexample_b[i] {
+						dec_ok = false
+					}
+				}
+			}
+			mut rep_bud := check.run_exhaustive_pairs[u8](check.ExhaustivePairConfig{
+				min_len_a:     0
+				max_len_a:     max_l
+				min_len_b:     0
+				max_len_b:     max_l
+				max_cases:     bud
+				budget_policy: .stop_at_budget
+				order:         .by_total_len
+			}, alpha, drift_ex_pair_pass, unsafe { nil })!
+			defer {
+				rep_bud.destroy()
+			}
+			mut combined := []u8{len: rep.counterexample_a.len + 1 + rep.counterexample_b.len}
+			for i in 0 .. rep.counterexample_a.len {
+				combined[i] = rep.counterexample_a[i]
+			}
+			combined[rep.counterexample_a.len] = u8(`|`)
+			for i in 0 .. rep.counterexample_b.len {
+				combined[rep.counterexample_a.len + 1 + i] = rep.counterexample_b[i]
+			}
+			text_out = combined.bytestr()
+			unsafe { combined.free() }
+			status = rep.status.str()
+			int_out = i64(rep.total_cases)
+			int_sec = i64(rep.failing_case_index)
+			bool_out = !rep.passed && rep.has_counterexample && rep.failure_code == 732 && dec_ok
+			bool_sec = rep_bud.status == .budget_exhausted && !rep_bud.passed
+				&& rep_bud.cases_run == bud
+			observed_writes = ['state', 'out']
+		}
+		'exhaustive_chunk_splits' {
+			payload_str := ctx.when_str(case_id, 'text_arg')!
+			min_c := int(ctx.when_int(case_id, 'int_input')!)
+			max_c := int(ctx.when_int(case_id, 'int_arg')!)
+			mut payload := []u8{len: payload_str.len}
+			for i in 0 .. payload_str.len {
+				payload[i] = payload_str[i]
+			}
+			mut dec_cuts := []int{len: max_c}
+			defer {
+				unsafe {
+					payload.free()
+					dec_cuts.free()
+				}
+			}
+			cfg := check.ExhaustiveChunkSplitConfig{
+				min_cuts:      min_c
+				max_cuts:      max_c
+				max_cases:     64
+				budget_policy: .require_complete
+				split_policy:  .non_empty_chunks
+			}
+			mut rep := check.run_exhaustive_chunk_splits[u8](cfg, payload, drift_ex_chunk_fail_at_3,
+				unsafe { nil })!
+			defer {
+				rep.destroy()
+			}
+			dk := check.decode_exhaustive_chunk_split_into(cfg, payload.len, rep.failing_case_index, mut
+				dec_cuts)!
+			mut dec_ok := dk == rep.failing_cuts.len
+			if dec_ok {
+				for i in 0 .. dk {
+					if dec_cuts[i] != rep.failing_cuts[i] {
+						dec_ok = false
+					}
+				}
+			}
+			mut rep_vac := check.run_exhaustive_chunk_splits[u8](cfg, payload,
+				drift_ex_chunk_discard_all, unsafe { nil })!
+			defer {
+				rep_vac.destroy()
+			}
+			for c in rep.failing_cuts {
+				witness_ids << json2.Any(c)
+			}
+			status = rep.status.str()
+			int_out = i64(rep.total_cases)
+			int_sec = i64(rep.failing_case_index)
+			bool_out = !rep.passed && rep.has_counterexample && rep.failing_cuts.len == 1
+				&& rep.failure_code == 733 && dec_ok
+			bool_sec = rep_vac.status == .all_discarded && !rep_vac.passed
+				&& rep_vac.discards == rep_vac.total_cases
+			observed_writes = ['state', 'out']
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
 	}
 
 	mut frame_map := map[string]json2.Any{}
+	mut st_frame := map[string]json2.Any{}
+	mut out_frame := map[string]json2.Any{}
+	defer {
+		unsafe {
+			frame_map.free()
+			st_frame.free()
+			out_frame.free()
+		}
+	}
 	if 'state' !in observed_writes {
 		if state_before != '' || state_after != '' {
-			mut st := map[string]json2.Any{}
-			st['before'] = json2.Any(state_before)
-			st['after'] = json2.Any(state_after)
-			frame_map['state'] = json2.Any(st)
+			st_frame['before'] = json2.Any(state_before)
+			st_frame['after'] = json2.Any(state_after)
+			frame_map['state'] = json2.Any(st_frame)
 		} else {
 			frame_map['state'] = json2.Any(0)
 		}
 	}
 	if 'out' !in observed_writes {
-		frame_map['out'] = json2.Any(0)
+		if out_before != '' || out_after != '' {
+			out_frame['before'] = json2.Any(out_before)
+			out_frame['after'] = json2.Any(out_after)
+			frame_map['out'] = json2.Any(out_frame)
+		} else {
+			frame_map['out'] = json2.Any(0)
+		}
 	}
 	if frame_map.len > 0 {
 		frame_json := json2.Any(frame_map).json_str()
 		defer {
-			unsafe {
-				frame_json.free()
-				if state_before != '' {
-					state_before.free()
-				}
-				if state_after != '' {
-					state_after.free()
-				}
-			}
+			unsafe { frame_json.free() }
 		}
 		ctx.check_frame(case_id, frame_json)!
 	}
 
 	mut obs_map := map[string]json2.Any{}
+	defer {
+		unsafe { obs_map.free() }
+	}
 	obs_map['ok'] = json2.Any(ok)
 	obs_map['error_code'] = json2.Any(err_code)
 	obs_map['category'] = json2.Any(category)
@@ -381,19 +720,12 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['witness_ids'] = json2.Any(witness_ids)
 	obs := json2.Any(obs_map).json_str()
 	defer {
-		unsafe {
-			obs.free()
-			if err_code != '' {
-				err_code.free()
-			}
-			if text_out != '' {
-				text_out.free()
-			}
-		}
+		unsafe { obs.free() }
 	}
 	ctx.check_projection(case_id, obs)!
 	if !ctx.in_mutation {
 		payload := json2.decode[json2.Any](obs)!
+		writes_transferred = true
 		ctx.record_observation_with_writes(case_id, payload, observed_writes)
 	}
 }
@@ -410,6 +742,10 @@ fn test_check_core_contract() ! {
 		'property-falsified-minimizes-same-failure-code',
 		'property-unset-verdict-and-invalid-config-rejected',
 		'model-falsified-shrinks-and-vacuous-rejected',
+		'exhaustive-config-duplicates-and-overflow-rejected',
+		'exhaustive-seq-minimal-counterexample-and-decode',
+		'exhaustive-pairs-total-len-minimal-and-budget',
+		'exhaustive-chunk-splits-minimal-cuts-and-all-discarded',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'check-core'

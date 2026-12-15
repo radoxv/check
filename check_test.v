@@ -11,7 +11,7 @@ fn expect_err_code(err IError, expected_code int) {
 }
 
 fn test_seed_basics_and_fail_closed() {
-	assert version == '0.1.0'
+	assert version == '0.2.0'
 	assert seed_text_max_len == 49
 
 	zero := Seed{}
@@ -1552,4 +1552,924 @@ fn test_run_model_same_failure_code_preserves_original_mismatch() {
 	assert rep_any.status == .falsified
 	assert rep_any.shrunk_cmd_len == 1
 	assert rep_any.failing_commands[0] == u8(1)
+}
+
+enum TriSym {
+	x
+	y
+	z
+}
+
+struct PodSym {
+	tag u8
+	id  u16
+}
+
+fn ex_seq_pass_u8(_ []u8, ud voidptr) Verdict {
+	if ud != unsafe { nil } {
+		mut cnt := unsafe { &int(ud) }
+		unsafe {
+			*cnt += 1
+		}
+	}
+	return verdict_pass()
+}
+
+fn ex_seq_unset_u8(_ []u8, _ voidptr) Verdict {
+	return Verdict{}
+}
+
+fn ex_seq_discard_all_u8(_ []u8, _ voidptr) Verdict {
+	return verdict_discard()
+}
+
+fn ex_seq_fail_empty_u8(seq []u8, _ voidptr) Verdict {
+	if seq.len == 0 {
+		return verdict_fail(710)
+	}
+	return verdict_pass()
+}
+
+fn ex_seq_discard_even_len_u8(seq []u8, _ voidptr) Verdict {
+	if seq.len % 2 == 0 {
+		return verdict_discard()
+	}
+	return verdict_pass()
+}
+
+fn ex_seq_fail_pod(seq []PodSym, _ voidptr) Verdict {
+	if seq.len == 2 && seq[0].id == 20 && seq[1].id == 10 {
+		return verdict_fail(711)
+	}
+	return verdict_pass()
+}
+
+fn ex_seq_fail_tri(seq []TriSym, _ voidptr) Verdict {
+	if seq.len == 2 && seq[0] == .z && seq[1] == .x {
+		return verdict_fail(712)
+	}
+	return verdict_pass()
+}
+
+fn ex_pair_pass_u32(_ []u32, _ []u32, ud voidptr) Verdict {
+	if ud != unsafe { nil } {
+		mut cnt := unsafe { &int(ud) }
+		unsafe {
+			*cnt += 1
+		}
+	}
+	return verdict_pass()
+}
+
+fn ex_pair_unset_u32(_ []u32, _ []u32, _ voidptr) Verdict {
+	return Verdict{}
+}
+
+fn ex_pair_discard_all_u32(_ []u32, _ []u32, _ voidptr) Verdict {
+	return verdict_discard()
+}
+
+fn ex_pair_fail_empty_u32(a []u32, b []u32, _ voidptr) Verdict {
+	if a.len == 0 && b.len == 0 {
+		return verdict_fail(720)
+	}
+	return verdict_pass()
+}
+
+fn ex_chunk_pass_u8(_ []u8, _ []int, ud voidptr) Verdict {
+	if ud != unsafe { nil } {
+		mut cnt := unsafe { &int(ud) }
+		unsafe {
+			*cnt += 1
+		}
+	}
+	return verdict_pass()
+}
+
+fn ex_chunk_unset_u8(_ []u8, _ []int, _ voidptr) Verdict {
+	return Verdict{}
+}
+
+fn ex_chunk_discard_all_u8(_ []u8, _ []int, _ voidptr) Verdict {
+	return verdict_discard()
+}
+
+fn ex_chunk_fail_zero_cuts_u8(_ []u8, cuts []int, _ voidptr) Verdict {
+	if cuts.len == 0 {
+		return verdict_fail(730)
+	}
+	return verdict_pass()
+}
+
+fn test_exhaustive_config_validation_and_counts() {
+	// Zero-value configs fail closed.
+	if _ := (ExhaustiveSeqConfig{}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := (ExhaustivePairConfig{}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := (ExhaustiveChunkSplitConfig{}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	// Unset policies, zero max_cases, and inverted bounds.
+	if _ := (ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     0
+		budget_policy: .require_complete
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := (ExhaustiveSeqConfig{
+		min_len:       3
+		max_len:       2
+		max_cases:     10
+		budget_policy: .require_complete
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	if _ := (ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     1
+		min_len_b:     0
+		max_len_b:     1
+		max_cases:     10
+		budget_policy: .require_complete
+		order:         .unset
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := (ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     1
+		min_len_b:     2
+		max_len_b:     1
+		max_cases:     10
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	if _ := (ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     10
+		budget_policy: .require_complete
+		split_policy:  .unset
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := (ExhaustiveChunkSplitConfig{
+		min_cuts:      -1
+		max_cuts:      2
+		max_cases:     10
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	if _ := (ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      max_exhaustive_cuts + 1
+		max_cases:     10
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}).validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+
+	// count_exhaustive_seqs exact boundaries and overflow guards.
+	if _ := count_exhaustive_seqs(0, 0, 1) {
+		assert false
+	} else {
+		expect_err_code(err, err_empty_domain)
+	}
+	if _ := count_exhaustive_seqs(max_exhaustive_alphabet_len + 1, 0, 1) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	if _ := count_exhaustive_seqs(2, 3, 2) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	assert (count_exhaustive_seqs(1, 0, 0) or { panic('1^0') }) == u64(1)
+	assert (count_exhaustive_seqs(1, 63, 65) or { panic('1^63..65') }) == u64(3)
+	assert (count_exhaustive_seqs(1, 0, max_int) or { panic('1^0..max_int') }) == u64(max_int) +
+		u64(1)
+	assert (count_exhaustive_seqs(2, 0, 3) or { panic('2^0..3') }) == u64(15)
+	assert (count_exhaustive_seqs(2, 0, 63) or { panic('2^0..63') }) == max_u64
+	assert (count_exhaustive_seqs(2, 63, 63) or { panic('2^63') }) == (u64(1) << 63)
+	if _ := count_exhaustive_seqs(2, 0, 64) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	if _ := count_exhaustive_seqs(2, 64, 64) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert (count_exhaustive_seqs(3, 0, 4) or { panic('3^0..4') }) == u64(121)
+	assert (count_exhaustive_seqs(3, 0, 40) or { panic('3^0..40') }) == u64(18236498188585393201)
+	if _ := count_exhaustive_seqs(3, 0, 41) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	if _ := count_exhaustive_seqs(256, 8, 8) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+
+	// count_exhaustive_pairs exact boundaries, range precedence, and product overflow.
+	assert (count_exhaustive_pairs(2, 0, 3, 0, 3) or { panic('pairs 15*15') }) == u64(225)
+	assert (count_exhaustive_pairs(2, 0, 63, 0, 0) or { panic('pairs max_u64*1') }) == max_u64
+	if _ := count_exhaustive_pairs(2, 0, 63, 0, 1) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	if _ := count_exhaustive_pairs(2, 0, 64, 5, 2) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+
+	// count_exhaustive_chunk_splits exact boundaries and binomial overflow.
+	if _ := count_exhaustive_chunk_splits(4, 0, 1, .unset) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := count_exhaustive_chunk_splits(-1, 0, 1, .non_empty_chunks) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := count_exhaustive_chunk_splits(0, 1, 2, .non_empty_chunks) {
+		assert false
+	} else {
+		expect_err_code(err, err_empty_domain)
+	}
+	if _ := count_exhaustive_chunk_splits(1, 1, 2, .non_empty_chunks) {
+		assert false
+	} else {
+		expect_err_code(err, err_empty_domain)
+	}
+	assert (count_exhaustive_chunk_splits(0, 0, 2, .non_empty_chunks) or { panic('empty 0..2') }) == u64(1)
+	assert (count_exhaustive_chunk_splits(5, 0, 2, .non_empty_chunks) or { panic('5 0..2') }) == u64(11)
+	assert (count_exhaustive_chunk_splits(5, 0, 100, .non_empty_chunks) or { panic('5 0..100') }) == u64(16)
+	assert (count_exhaustive_chunk_splits(67, 33, 33, .non_empty_chunks) or { panic('C(66,33)') }) == u64(7219428434016265740)
+	if _ := count_exhaustive_chunk_splits(69, 34, 34, .non_empty_chunks) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert (count_exhaustive_chunk_splits(0, 0, 3, .allow_empty_chunks) or { panic('empty allow') }) == u64(4)
+	assert (count_exhaustive_chunk_splits(2, 0, 2, .allow_empty_chunks) or { panic('2 allow') }) == u64(10)
+	if _ := count_exhaustive_chunk_splits(35, 34, 34, .allow_empty_chunks) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+}
+
+fn test_exhaustive_duplicates_nil_unset_and_atomicity() {
+	seq_cfg := ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}
+	pair_cfg := ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     2
+		max_cases:     64
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	chunk_cfg := ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     16
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}
+
+	// Empty alphabet rejected.
+	empty_u8 := []u8{}
+	if _ := run_exhaustive_seq[u8](seq_cfg, empty_u8, ex_seq_pass_u8, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_empty_domain)
+	}
+	empty_u32 := []u32{}
+	if _ := run_exhaustive_pairs[u32](pair_cfg, empty_u32, ex_pair_pass_u32, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_empty_domain)
+	}
+
+	// Duplicate symbols rejected (u8, u32, POD struct, and non-reflexive f64 NaN).
+	dup_u8 := [u8(`a`), u8(`b`), u8(`a`)]
+	dup_u32 := [u32(7), u32(9), u32(9)]
+	dup_pod := [PodSym{
+		tag: 1
+		id:  10
+	}, PodSym{
+		tag: 1
+		id:  10
+	}]
+	nan_alpha := [0.0, math.nan()]
+	ab_u8 := [u8(`a`), u8(`b`)]
+	ab_u32 := [u32(1), u32(2)]
+	data5 := [u8(`a`), u8(`b`), u8(`c`), u8(`d`), u8(`e`)]
+	defer {
+		unsafe {
+			dup_u8.free()
+			dup_u32.free()
+			dup_pod.free()
+			nan_alpha.free()
+			ab_u8.free()
+			ab_u32.free()
+			data5.free()
+		}
+	}
+	if _ := run_exhaustive_seq[u8](seq_cfg, dup_u8, ex_seq_pass_u8, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := run_exhaustive_pairs[u32](pair_cfg, dup_u32, ex_pair_pass_u32, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := run_exhaustive_seq[PodSym](seq_cfg, dup_pod, ex_seq_fail_pod, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	mut nan_out := []f64{len: 2, init: 9.0}
+	defer {
+		unsafe { nan_out.free() }
+	}
+	if _ := decode_exhaustive_seq_into[f64](seq_cfg, nan_alpha, 0, mut nan_out) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	assert nan_out[0] == 9.0 && nan_out[1] == 9.0
+
+	// Nil callbacks rejected.
+	if _ := run_exhaustive_seq[u8](seq_cfg, ab_u8, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := run_exhaustive_pairs[u32](pair_cfg, ab_u32, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if _ := run_exhaustive_chunk_splits[u8](chunk_cfg, ab_u8, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+
+	// .require_complete rejects before invoking callback even once.
+	mut calls := 0
+	if _ := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       3
+		max_cases:     14
+		budget_policy: .require_complete
+	}, ab_u8, ex_seq_pass_u8, &calls) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert calls == 0
+
+	if _ := run_exhaustive_pairs[u32](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     2
+		max_cases:     48
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}, ab_u32, ex_pair_pass_u32, &calls) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert calls == 0
+
+	if _ := run_exhaustive_chunk_splits[u8](ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     10
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}, data5, ex_chunk_pass_u8, &calls) {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	assert calls == 0
+
+	// Unset verdict fails closed with err_invalid_verdict (0 leaks under LSan).
+	if _ := run_exhaustive_seq[u8](seq_cfg, ab_u8, ex_seq_unset_u8, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+	if _ := run_exhaustive_pairs[u32](pair_cfg, ab_u32, ex_pair_unset_u32, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+	if _ := run_exhaustive_chunk_splits[u8](chunk_cfg, data5, ex_chunk_unset_u8, unsafe { nil }) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+
+	// Decode error atomicity: sentinel buffers must remain untouched on error.
+	mut seq_tiny := []u8{len: 1, init: u8(0xa5)}
+	defer {
+		unsafe { seq_tiny.free() }
+	}
+	if _ := decode_exhaustive_seq_into[u8](seq_cfg, ab_u8, 3, mut seq_tiny) {
+		assert false
+	} else {
+		expect_err_code(err, err_buffer_too_small)
+	}
+	assert seq_tiny[0] == u8(0xa5)
+	if _ := decode_exhaustive_seq_into[u8](seq_cfg, ab_u8, 7, mut seq_tiny) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	assert seq_tiny[0] == u8(0xa5)
+
+	mut pa_ok := []u32{len: 2, init: u32(0xdead)}
+	mut pb_tiny := []u32{len: 1, init: u32(0xbeef)}
+	defer {
+		unsafe {
+			pa_ok.free()
+			pb_tiny.free()
+		}
+	}
+	// Index 5 in by_total_len for 0..2 x 0..2 is ("", [1,1]) -> len_a=0, len_b=2 -> pb_tiny too small.
+	if _ := decode_exhaustive_pair_into[u32](pair_cfg, ab_u32, 5, mut pa_ok, mut pb_tiny) {
+		assert false
+	} else {
+		expect_err_code(err, err_buffer_too_small)
+	}
+	assert pa_ok[0] == u32(0xdead) && pa_ok[1] == u32(0xdead) && pb_tiny[0] == u32(0xbeef)
+
+	mut cuts_tiny := []int{len: 1, init: -99}
+	defer {
+		unsafe { cuts_tiny.free() }
+	}
+	// Index 5 for input_len=5, 0..2 non-empty is first 2-cut split [1, 2].
+	if _ := decode_exhaustive_chunk_split_into(chunk_cfg, 5, 5, mut cuts_tiny) {
+		assert false
+	} else {
+		expect_err_code(err, err_buffer_too_small)
+	}
+	assert cuts_tiny[0] == -99
+}
+
+fn test_exhaustive_statuses_generics_and_idempotent_destroy() {
+	ab_u8 := [u8(`a`), u8(`b`)]
+	ab_u32 := [u32(10), u32(20)]
+	data5 := [u8(`a`), u8(`b`), u8(`c`), u8(`d`), u8(`e`)]
+	pods := [PodSym{
+		tag: 1
+		id:  10
+	}, PodSym{
+		tag: 2
+		id:  20
+	}]
+	tris := [TriSym.x, .y, .z]
+	defer {
+		unsafe {
+			ab_u8.free()
+			ab_u32.free()
+			data5.free()
+			pods.free()
+			tris.free()
+		}
+	}
+
+	// Empty counterexample (len 0) preserves has_counterexample until destroy().
+	mut rep_empty := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     10
+		budget_policy: .require_complete
+	}, ab_u8, ex_seq_fail_empty_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_empty.status == .falsified && !rep_empty.passed
+	assert rep_empty.has_counterexample && rep_empty.counterexample.len == 0
+	assert rep_empty.failing_case_index == 0 && rep_empty.cases_run == 1 && rep_empty.failure_code == 710
+	rep_empty.destroy()
+	assert !rep_empty.has_counterexample
+	rep_empty.destroy()
+
+	mut rep_pair_empty := run_exhaustive_pairs[u32](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     1
+		min_len_b:     0
+		max_len_b:     1
+		max_cases:     16
+		budget_policy: .require_complete
+		order:         .by_first_then_second
+	}, ab_u32, ex_pair_fail_empty_u32, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_pair_empty.status == .falsified && rep_pair_empty.has_counterexample
+	assert rep_pair_empty.counterexample_a.len == 0 && rep_pair_empty.counterexample_b.len == 0
+	assert rep_pair_empty.failure_code == 720
+	rep_pair_empty.destroy()
+	assert !rep_pair_empty.has_counterexample
+	rep_pair_empty.destroy()
+
+	mut rep_chunk_zero := run_exhaustive_chunk_splits[u8](ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     16
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}, data5, ex_chunk_fail_zero_cuts_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_chunk_zero.status == .falsified && rep_chunk_zero.has_counterexample
+	assert rep_chunk_zero.failing_cuts.len == 0 && rep_chunk_zero.failure_code == 730
+	rep_chunk_zero.destroy()
+	assert !rep_chunk_zero.has_counterexample
+	rep_chunk_zero.destroy()
+
+	// .all_discarded prevents vacuous pass across all three combinators.
+	mut rep_all_d := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}, ab_u8, ex_seq_discard_all_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_all_d.destroy()
+	}
+	assert rep_all_d.status == .all_discarded && !rep_all_d.passed && rep_all_d.discards == 7
+
+	mut rep_pair_d := run_exhaustive_pairs[u32](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     1
+		min_len_b:     0
+		max_len_b:     1
+		max_cases:     16
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}, ab_u32, ex_pair_discard_all_u32, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_pair_d.destroy()
+	}
+	assert rep_pair_d.status == .all_discarded && !rep_pair_d.passed && rep_pair_d.discards == 9
+
+	mut rep_chunk_d := run_exhaustive_chunk_splits[u8](ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     16
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}, data5, ex_chunk_discard_all_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_chunk_d.destroy()
+	}
+	assert rep_chunk_d.status == .all_discarded && !rep_chunk_d.passed && rep_chunk_d.discards == 11
+
+	// Partial discards + passes still pass honestly with exact discard count.
+	mut rep_partial := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}, ab_u8, ex_seq_discard_even_len_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_partial.destroy()
+	}
+	assert rep_partial.status == .passed && rep_partial.passed && rep_partial.cases_run == 7
+		&& rep_partial.discards == 5
+
+	// .stop_at_budget returns .budget_exhausted with exact cases_run.
+	mut rep_bud_s := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       4
+		max_cases:     10
+		budget_policy: .stop_at_budget
+	}, ab_u8, ex_seq_pass_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_bud_s.destroy()
+	}
+	assert rep_bud_s.status == .budget_exhausted && !rep_bud_s.passed
+		&& rep_bud_s.total_cases == 31 && rep_bud_s.cases_run == 10
+
+	mut rep_bud_p := run_exhaustive_pairs[u32](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     2
+		max_cases:     12
+		budget_policy: .stop_at_budget
+		order:         .by_total_len
+	}, ab_u32, ex_pair_pass_u32, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_bud_p.destroy()
+	}
+	assert rep_bud_p.status == .budget_exhausted && !rep_bud_p.passed
+		&& rep_bud_p.total_cases == 49 && rep_bud_p.cases_run == 12
+
+	mut rep_bud_c := run_exhaustive_chunk_splits[u8](ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     4
+		budget_policy: .stop_at_budget
+		split_policy:  .non_empty_chunks
+	}, data5, ex_chunk_pass_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_bud_c.destroy()
+	}
+	assert rep_bud_c.status == .budget_exhausted && !rep_bud_c.passed
+		&& rep_bud_c.total_cases == 11 && rep_bud_c.cases_run == 4
+
+	// Generic POD struct and enum alphabets.
+	mut rep_pod := run_exhaustive_seq[PodSym](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}, pods, ex_seq_fail_pod, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_pod.destroy()
+	}
+	assert rep_pod.status == .falsified && rep_pod.failing_case_index == 5
+		&& rep_pod.counterexample.len == 2 && rep_pod.counterexample[0].id == 20
+		&& rep_pod.counterexample[1].id == 10
+
+	mut rep_tri := run_exhaustive_seq[TriSym](ExhaustiveSeqConfig{
+		min_len:       1
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}, tris, ex_seq_fail_tri, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_tri.destroy()
+	}
+	assert rep_tri.status == .falsified && rep_tri.failing_case_index == 9
+		&& rep_tri.counterexample[0] == .z && rep_tri.counterexample[1] == .x
+
+	// Zero-value reports are safe to destroy idempotently.
+	mut zs := ExhaustiveSeqReport[u8]{}
+	zs.destroy()
+	mut zp := ExhaustivePairReport[u8]{}
+	zp.destroy()
+	mut zc := ExhaustiveChunkSplitReport{}
+	zc.destroy()
+}
+
+fn test_exhaustive_seq_len_cap_overlap_and_fast_chunk_decode() {
+	// max_len > max_exhaustive_seq_len (including V's max_i32 sentinel and max_int) fails closed.
+	bad_lens := [max_exhaustive_seq_len + 1, max_i32, max_int]!
+	for bl in bad_lens {
+		if _ := (ExhaustiveSeqConfig{
+			min_len:       0
+			max_len:       bl
+			max_cases:     1
+			budget_policy: .stop_at_budget
+		}).validate() {
+			assert false
+		} else {
+			expect_err_code(err, err_limit_exceeded)
+		}
+		if _ := (ExhaustivePairConfig{
+			min_len_a:     0
+			max_len_a:     bl
+			min_len_b:     0
+			max_len_b:     1
+			max_cases:     1
+			budget_policy: .stop_at_budget
+			order:         .by_total_len
+		}).validate() {
+			assert false
+		} else {
+			expect_err_code(err, err_limit_exceeded)
+		}
+		if _ := (ExhaustivePairConfig{
+			min_len_a:     0
+			max_len_a:     1
+			min_len_b:     0
+			max_len_b:     bl
+			max_cases:     1
+			budget_policy: .stop_at_budget
+			order:         .by_first_then_second
+		}).validate() {
+			assert false
+		} else {
+			expect_err_code(err, err_limit_exceeded)
+		}
+	}
+
+	// Unary alphabet with max_len == max_exhaustive_seq_len and max_cases == 1 only visits len 0.
+	u1 := [u8(`x`)]
+	defer {
+		unsafe { u1.free() }
+	}
+	mut rep_u1 := run_exhaustive_seq[u8](ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       max_exhaustive_seq_len
+		max_cases:     1
+		budget_policy: .stop_at_budget
+	}, u1, ex_seq_pass_u8, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_u1.status == .budget_exhausted && rep_u1.cases_run == 1
+		&& rep_u1.total_cases == u64(max_exhaustive_seq_len) + 1
+	rep_u1.destroy()
+
+	mut rep_p1 := run_exhaustive_pairs[u8](ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     max_exhaustive_seq_len
+		min_len_b:     0
+		max_len_b:     max_exhaustive_seq_len
+		max_cases:     1
+		budget_policy: .stop_at_budget
+		order:         .by_total_len
+	}, u1, fn (_ []u8, _ []u8, _ voidptr) Verdict {
+		return verdict_pass()
+	}, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_p1.status == .budget_exhausted && rep_p1.cases_run == 1
+	rep_p1.destroy()
+
+	// Overlapping alphabet/out and out_a/out_b fail closed atomically without corrupting bytes.
+	mut shared_buf := [u8(`a`), u8(`b`), u8(`c`)]
+	defer {
+		unsafe { shared_buf.free() }
+	}
+	seq_cfg := ExhaustiveSeqConfig{
+		min_len:       0
+		max_len:       2
+		max_cases:     16
+		budget_policy: .require_complete
+	}
+	mut alias_out := unsafe { shared_buf[..2] }
+	alpha_view := unsafe { shared_buf[..2] }
+	if _ := decode_exhaustive_seq_into[u8](seq_cfg, alpha_view, 5, mut alias_out) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	assert shared_buf[0] == u8(`a`) && shared_buf[1] == u8(`b`) && shared_buf[2] == u8(`c`)
+
+	pair_cfg := ExhaustivePairConfig{
+		min_len_a:     1
+		max_len_a:     2
+		min_len_b:     1
+		max_len_b:     2
+		max_cases:     64
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	mut pair_alias := []u8{len: 3, init: u8(0x77)}
+	defer {
+		unsafe { pair_alias.free() }
+	}
+	mut pa_view := unsafe { pair_alias[..2] }
+	mut pb_view := unsafe { pair_alias[1..3] }
+	// Under .by_total_len for 1..2 x 1..2: total=2 has 4 pairs (0..3); total=3 len_a=1,len_b=2 has 8 (4..11);
+	// total=3 len_a=2,len_b=1 starts at index 12 -> out_a=[0..2) overlaps out_b=[1..2) at byte 1!
+	if _ := decode_exhaustive_pair_into[u8](pair_cfg, alpha_view, 12, mut pa_view, mut pb_view) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	assert pair_alias[0] == u8(0x77) && pair_alias[1] == u8(0x77) && pair_alias[2] == u8(0x77)
+
+	// Fast O(1) / O(log N) chunk-split decode on huge input_len (would hang if linear).
+	mut big_cuts := []int{len: 2}
+	defer {
+		unsafe { big_cuts.free() }
+	}
+	big_one_cfg := ExhaustiveChunkSplitConfig{
+		min_cuts:      1
+		max_cuts:      1
+		max_cases:     1
+		budget_policy: .stop_at_budget
+		split_policy:  .allow_empty_chunks
+	}
+	k1 := decode_exhaustive_chunk_split_into(big_one_cfg, max_int, u64(max_int), mut big_cuts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert k1 == 1 && big_cuts[0] == max_int
+
+	// 2 non-empty cuts on N = 100_000_000: last case is [99_999_998, 99_999_999].
+	big_two_cfg := ExhaustiveChunkSplitConfig{
+		min_cuts:      2
+		max_cuts:      2
+		max_cases:     1
+		budget_policy: .stop_at_budget
+		split_policy:  .non_empty_chunks
+	}
+	tot_big2 := count_exhaustive_chunk_splits(100_000_000, 2, 2, .non_empty_chunks) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	k2 := decode_exhaustive_chunk_split_into(big_two_cfg, 100_000_000, tot_big2 - 1, mut big_cuts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert k2 == 2 && big_cuts[0] == 99_999_998 && big_cuts[1] == 99_999_999
 }

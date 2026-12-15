@@ -24,6 +24,24 @@ fn prop_lt_50(v i64, _ voidptr) check.Verdict {
 	return check.verdict_pass()
 }
 
+fn ex_pair_comm_len(a []u8, b []u8, _ voidptr) check.Verdict {
+	if a.len + b.len != b.len + a.len {
+		return check.verdict_fail(1)
+	}
+	return check.verdict_pass()
+}
+
+fn ex_chunk_sum_invariant(input []u8, cuts []int, _ voidptr) check.Verdict {
+	mut total := 0
+	mut start := 0
+	for c in cuts {
+		total += c - start
+		start = c
+	}
+	total += input.len - start
+	return if total == input.len { check.verdict_pass() } else { check.verdict_fail(2) }
+}
+
 struct CounterState {
 mut:
 	val int
@@ -186,8 +204,49 @@ fn run_check_surface(seed check.Seed) ! {
 		model_rep.destroy()
 	}
 	assert model_rep.passed
-	C.printf(c'check: seed round-trip ok, shrunk=%lld, model_accepted=%llu\n', prop_rep.counterexample,
-		model_rep.accepted_steps)
+
+	mut ex_alpha := []u8{len: 2}
+	ex_alpha[0] = u8(`a`)
+	ex_alpha[1] = u8(`b`)
+	defer {
+		unsafe { ex_alpha.free() }
+	}
+	pair_cfg := check.ExhaustivePairConfig{
+		min_len_a:     0
+		max_len_a:     2
+		min_len_b:     0
+		max_len_b:     2
+		max_cases:     64
+		budget_policy: .require_complete
+		order:         .by_total_len
+	}
+	mut pair_rep := check.run_exhaustive_pairs[u8](pair_cfg, ex_alpha, ex_pair_comm_len,
+		unsafe { nil })!
+	defer {
+		pair_rep.destroy()
+	}
+	assert pair_rep.passed && pair_rep.cases_run == 49
+
+	mut chunk_in := []u8{len: 5}
+	for i in 0 .. 5 {
+		chunk_in[i] = u8(`a` + i)
+	}
+	defer {
+		unsafe { chunk_in.free() }
+	}
+	mut chunk_rep := check.run_exhaustive_chunk_splits[u8](check.ExhaustiveChunkSplitConfig{
+		min_cuts:      0
+		max_cuts:      2
+		max_cases:     16
+		budget_policy: .require_complete
+		split_policy:  .non_empty_chunks
+	}, chunk_in, ex_chunk_sum_invariant, unsafe { nil })!
+	defer {
+		chunk_rep.destroy()
+	}
+	assert chunk_rep.passed && chunk_rep.cases_run == 11
+	C.printf(c'check: seed round-trip ok, shrunk=%lld, model_accepted=%llu, exhaustive_pairs=%llu, chunk_splits=%llu\n',
+		prop_rep.counterexample, model_rep.accepted_steps, pair_rep.cases_run, chunk_rep.cases_run)
 }
 
 fn run_fuzz_surface(seed check.Seed) ! {

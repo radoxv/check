@@ -1099,6 +1099,178 @@ fn test_replay_schedule_verdict_divergence() {
 	}
 }
 
+struct SharedExhaustiveData {
+	alphabet []u8
+	payload  []u8
+mut:
+	failures i64
+}
+
+fn tsan_seq_cb(seq []u8, _ voidptr) check.Verdict {
+	if seq.len == 3 && seq[0] == u8(`b`) && seq[1] == u8(`a`) && seq[2] == u8(`c`) {
+		return check.verdict_fail(901)
+	}
+	return check.verdict_pass()
+}
+
+fn tsan_pair_cb(a []u8, b []u8, _ voidptr) check.Verdict {
+	if a.len == 1 && b.len == 1 && a[0] == u8(`c`) && b[0] == u8(`a`) {
+		return check.verdict_fail(902)
+	}
+	return check.verdict_pass()
+}
+
+fn tsan_chunk_cb(input []u8, cuts []int, _ voidptr) check.Verdict {
+	// Verify checksum across all chunks via index reads (zero shared array-flag mutation).
+	mut sum := u64(0)
+	mut start := 0
+	for c in cuts {
+		for i := start; i < c; i++ {
+			sum += u64(input[i])
+		}
+		start = c
+	}
+	for i := start; i < input.len; i++ {
+		sum += u64(input[i])
+	}
+	if sum == 0 && input.len > 0 {
+		return check.verdict_fail(999)
+	}
+	if cuts.len == 2 && cuts[0] == 2 && cuts[1] == 4 {
+		return check.verdict_fail(903)
+	}
+	return check.verdict_pass()
+}
+
+fn tsan_chunk_slice_cb(input []u8, cuts []int, _ voidptr) check.Verdict {
+	// Exercise real V slice creation on a thread-local input copy under TSan.
+	mut total := 0
+	mut start := 0
+	for c in cuts {
+		part := input[start..c]
+		total += part.len
+		start = c
+	}
+	tail := input[start..]
+	total += tail.len
+	if total != input.len {
+		return check.verdict_fail(998)
+	}
+	return check.verdict_pass()
+}
+
+fn tsan_exhaustive_worker(ud voidptr) {
+	mut shared_data := unsafe { &SharedExhaustiveData(ud) }
+	for _ in 0 .. 4 {
+		mut srep := check.run_exhaustive_seq[u8](check.ExhaustiveSeqConfig{
+			min_len:       0
+			max_len:       4
+			max_cases:     256
+			budget_policy: .require_complete
+		}, shared_data.alphabet, tsan_seq_cb, unsafe { nil }) or {
+			errors.destroy_error(err)
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+		s_ok := srep.status == .falsified && srep.failure_code == 901
+			&& srep.counterexample.len == 3 && srep.counterexample[0] == u8(`b`)
+		srep.destroy()
+		if !s_ok {
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+
+		mut prep := check.run_exhaustive_pairs[u8](check.ExhaustivePairConfig{
+			min_len_a:     0
+			max_len_a:     2
+			min_len_b:     0
+			max_len_b:     2
+			max_cases:     256
+			budget_policy: .require_complete
+			order:         .by_total_len
+		}, shared_data.alphabet, tsan_pair_cb, unsafe { nil }) or {
+			errors.destroy_error(err)
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+		p_ok := prep.status == .falsified && prep.failure_code == 902
+			&& prep.counterexample_a.len == 1 && prep.counterexample_b.len == 1
+		prep.destroy()
+		if !p_ok {
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+
+		mut crep := check.run_exhaustive_chunk_splits[u8](check.ExhaustiveChunkSplitConfig{
+			min_cuts:      0
+			max_cuts:      2
+			max_cases:     64
+			budget_policy: .require_complete
+			split_policy:  .non_empty_chunks
+		}, shared_data.payload, tsan_chunk_cb, unsafe { nil }) or {
+			errors.destroy_error(err)
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+		c_ok := crep.status == .falsified && crep.failure_code == 903
+			&& crep.failing_cuts.len == 2 && crep.failing_cuts[0] == 2
+			&& crep.failing_cuts[1] == 4
+		crep.destroy()
+		if !c_ok {
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+
+		// Also verify real sub-slicing on a thread-local copy of payload under TSan.
+		mut local_payload := []u8{len: shared_data.payload.len}
+		for i := 0; i < shared_data.payload.len; i++ {
+			local_payload[i] = shared_data.payload[i]
+		}
+		mut s_crep := check.run_exhaustive_chunk_splits[u8](check.ExhaustiveChunkSplitConfig{
+			min_cuts:      0
+			max_cuts:      2
+			max_cases:     64
+			budget_policy: .require_complete
+			split_policy:  .non_empty_chunks
+		}, local_payload, tsan_chunk_slice_cb, unsafe { nil }) or {
+			unsafe { local_payload.free() }
+			errors.destroy_error(err)
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+		unsafe { local_payload.free() }
+		sc_ok := s_crep.passed && s_crep.cases_run == 16
+		s_crep.destroy()
+		if !sc_ok {
+			stdatomic.add_i64(&shared_data.failures, 1)
+			return
+		}
+	}
+}
+
+fn test_exhaustive_combinators_concurrent_tsan() {
+	mut shared_data := &SharedExhaustiveData{
+		alphabet: [u8(`a`), u8(`b`), u8(`c`)]
+		payload:  [u8(`0`), u8(`1`), u8(`2`), u8(`3`), u8(`4`), u8(`5`)]
+	}
+	defer {
+		unsafe {
+			shared_data.alphabet.free()
+			shared_data.payload.free()
+			free(shared_data)
+		}
+	}
+	t0 := spawn tsan_exhaustive_worker(voidptr(shared_data))
+	t1 := spawn tsan_exhaustive_worker(voidptr(shared_data))
+	t2 := spawn tsan_exhaustive_worker(voidptr(shared_data))
+	t3 := spawn tsan_exhaustive_worker(voidptr(shared_data))
+	t0.wait()
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	assert stdatomic.load_i64(&shared_data.failures) == 0
+}
+
 struct BlockedPriorityZeroState {
 mut:
 	phase       int

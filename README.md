@@ -106,7 +106,7 @@ and linearizability checks, verified leak-free with `make lsan`).
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [Check](docs/modules/check.md) | `import check` | `Seed`, `Gen[T]`, `Shrinker[T]`, `run_property`, and stateful `run_model` with counterexample shrinking |
+| [Check](docs/modules/check.md) | `import check` | `Seed`, `Gen[T]`, `Shrinker[T]`, `run_property`, stateful `run_model`, and deterministic exhaustive small-alphabet, pair, and chunk-split combinators |
 | [Fuzz](docs/modules/fuzz.md) | `import check.fuzz` | Bounded deduplicated `Corpus`, deterministic `Mutator`, binary `Case` replay/minimization, and `fuzz.run` |
 | [Fault](docs/modules/fault.md) | `import check.fault` | `FaultPlan`, thread-safe named-point `FaultInjector`, virtual-clock delays, partial I/O, corruption, and OOM faults |
 | [Concurrent](docs/modules/concurrent.md) | `import check.concurrent` | Bounded linearizability checker (`History`, `Operation`, `Model`, `Counterexample`), PCT `Schedule` runner, and threaded `run_stress` |
@@ -127,8 +127,8 @@ and linearizability checks, verified leak-free with `make lsan`).
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 50
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 54
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

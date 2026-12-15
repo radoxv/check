@@ -41,6 +41,20 @@ Oracles never share internal production predicates with the code under test.
   a fresh state reproduces the exact mismatch at `report.mismatch_step`. When
   `accepted_steps < cfg.min_accepted_steps`, `run_model` returns
   `.vacuous_transitions` instead of a false pass.
+- **Exhaustive small-alphabet, pair, and chunk-split completeness & bijection law:**
+  Against independent recursive sequence, Cartesian pair, and combination/
+  composition generators plus closed-form `sum |A|^L` and binomial formulas,
+  `run_exhaustive_seq`, `run_exhaustive_pairs` (`.by_total_len` and
+  `.by_first_then_second`), and `run_exhaustive_chunk_splits` (`.non_empty_chunks`
+  and `.allow_empty_chunks`) visit every element in exact deterministic order
+  with zero duplicates, zero omissions, and exact `decode_exhaustive_*_into`
+  bijection across all `0..total_cases-1`. Injected faults (including multiple
+  simultaneous faults, an overlapping affix-trimming edit-distance defect, and
+  a cross-chunk escape-carry streaming defect) are always caught at the
+  shortest/fewest-cut lexicographically minimal counterexample. Targeted word-
+  boundary suites (`63/64/65` and `127/128/129`) demonstrate that short
+  exhaustive runs (`len <= 6`) must be paired with boundary probes to catch
+  64-bit word defects.
 
 ## 2. `check.fuzz` (`fuzz/fuzz_laws_test.v`)
 
