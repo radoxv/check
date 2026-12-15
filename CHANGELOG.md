@@ -4,7 +4,14 @@ All notable changes to `radoxv/check` are documented in this file.
 
 ## [Unreleased]
 
-- Align CI dependency pins to `radoxv/base` v0.2.2 and root `radoxv/tasks` v0.1.1.
+## 0.2.0
+
+- **Root `check` (`exhaustive.v`):** added deterministic zero-allocation-per-iteration exhaustive verification combinators over small generic POD alphabets and input buffers using plain function pointers plus borrowed `voidptr` (zero new runtime dependencies, `-gc none` leak-free and TSan race-free):
+  - Single-sequence enumeration (`ExhaustiveSeqConfig`, `ExhaustiveSeqReport[T]`, `count_exhaustive_seqs`, `run_exhaustive_seq`, `decode_exhaustive_seq_into`) in shortlex order over `min_len..max_len`.
+  - Pair-of-sequences enumeration (`ExhaustivePairConfig`, `PairOrder`, `PairLengths`, `ExhaustivePairReport[T]`, `count_exhaustive_pairs`, `run_exhaustive_pairs`, `decode_exhaustive_pair_into`) supporting `.by_total_len` (minimizing `len(a) + len(b)` first) and `.by_first_then_second` orders.
+  - Streaming chunk-split enumeration (`ExhaustiveChunkSplitConfig`, `ChunkSplitPolicy`, `ExhaustiveChunkSplitReport`, `count_exhaustive_chunk_splits`, `run_exhaustive_chunk_splits`, `decode_exhaustive_chunk_split_into`) over `.non_empty_chunks` and `.allow_empty_chunks` cut boundaries.
+  - Explicit fail-closed `.validate()`, `ExhaustiveBudgetPolicy` (`.require_complete` / `.stop_at_budget`), anti-vacuous `ExhaustiveStatus.all_discarded`, alphabet uniqueness and non-reflexive (`NaN`) rejection, checked `u64` power/binomial overflow guards, error-atomic `decode_*_into` replay, and idempotent `destroy()`.
+- **CI, Release & Contracts:** updated `v_deps` in `.github/workflows/ci.yml` to `base@v0.2.4`, `memory@v0.2.0`, `kernels@v0.3.0`, `collections@v0.2.0`, and `tasks@v0.2.0`; enabled `attach_drift_evidence: true` in `.github/workflows/release.yml`; extended `check-core` DRIFT contract (`10 -> 14` cases, `54` total across 5 contracts), `examples/basic`, and `make ext-probe`.
 
 ## 0.1.0 — Initial Phase-02 Core/Infra release
 

@@ -28,4 +28,4 @@ Local verification covers all 5 modules across:
 - `make lsan` (0 leaks under `-gc none` + GCC ASan/LSan/UBSan across all tests and examples)
 - `make tsan` (0 data races under `-gc none` + GCC ThreadSanitizer across concurrent suites)
 - `make lint` (`vlint` schema v2 semantic rules with `gc_none = true`, 0 errors and warnings)
-- `make bridge-provenance`, `make drift-check`, and `make drift-gate` (5 owner-approved contracts / 50 verified cases with fresh contract mutants).
+- `make bridge-provenance`, `make drift-check`, and `make drift-gate` (5 contracts / 54 cases with fresh contract mutants, gated on owner approval).

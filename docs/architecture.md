@@ -3,8 +3,8 @@
 `radoxv/check` closes Phase 02 (Core / Infra) of the V6 ecosystem DAG by
 providing five explicit-policy verification and falsification surfaces (`check`,
 `check.fuzz`, `check.fault`, `check.concurrent`, `check.numerics`) depending
-**exclusively** on `radoxv/base` (`v0.2.2`), `radoxv/memory` (`v0.1.0`),
-`radoxv/kernels` (`v0.2.0`), and root `radoxv/tasks` (`v0.1.1`) plus V 0.5.3
+**exclusively** on `radoxv/base` (`v0.2.4`), `radoxv/memory` (`v0.2.0`),
+`radoxv/kernels` (`v0.3.0`), and root `radoxv/tasks` (`v0.2.0`) plus V 0.5.3
 `vlib` and OS/C ABI, with zero cycles.
 
 ## 1. Repository Layout
@@ -23,6 +23,7 @@ gen.v                             # Layer 0: Gen[T], EdgeBias, unbiased samplers
 shrink.v                          # Layer 0: Shrinker[T], deterministic primitive/byte shrinkers
 property.v                        # Layer 0: Verdict, PropertyConfig, PropertyReport[T], run_property, property
 model.v                           # Layer 0: state-aware run_model with restarts, coverage counters, sequence shrinking
+exhaustive.v                      # Layer 0: deterministic zero-alloc exhaustive small-alphabet, pair, and chunk-split combinators
 fuzz/                             # Layer 1: `check.fuzz` (Target, Corpus, Case, Mutator, fuzz.run)
 fault/                            # Layer 1: `check.fault` (FaultPlan, FaultInjector, PointId, TriggerCap, Failure, FaultReport)
 concurrent/                       # Layer 1: `check.concurrent` (History[I, O], Operation[I, O], Model[S, I, O], WGL checker, Schedule/PCT, run_stress)
@@ -62,14 +63,14 @@ radoxv/check (compiled runtime import closure):
   Layer 0:  check            ──► base.errors, memory, kernels.random, vlib:{math}
 
 Allowed external runtime dependencies:
-  radoxv/tasks   (v0.1.1, root module only) ──► radoxv/memory, radoxv/base
-  radoxv/kernels (v0.2.0)                   ──► radoxv/memory, radoxv/base
-  radoxv/memory  (v0.1.0)                   ──► radoxv/base
-  radoxv/base    (v0.2.2)                   ──► vlib only
+  radoxv/tasks   (v0.2.0, root module only) ──► radoxv/memory, radoxv/base
+  radoxv/kernels (v0.3.0)                   ──► radoxv/memory, radoxv/base
+  radoxv/memory  (v0.2.0)                   ──► radoxv/base
+  radoxv/base    (v0.2.4)                   ──► vlib only
 ```
 
 ### Compiled Import Closure vs Package Manifest Closure
-In `radoxv/tasks` (`v0.1.1`), root `tasks.v` (`Scope`, `Task[T]`, `TaskGroup`)
+In `radoxv/tasks` (`v0.2.0`), root `tasks.v` (`Scope`, `Task[T]`, `TaskGroup`)
 imports only `base.errors`, `base.context`, `memory`, `sync`, and `time`. By
 contrast, `tasks`'s own submodules (`tasks.workers`, `tasks.actors`, etc.)
 import `collections.*`, so `tasks/v.mod` lists `radoxv/collections`.

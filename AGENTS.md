@@ -2,8 +2,9 @@
 
 Explicit-policy V verification and falsification library (pinned compiler in
 `.v-version` and `tools/v-commit`). `check.v` (+ `gen.v`, `shrink.v`,
-`property.v`, `model.v`) forms the root module `check`; `fuzz`, `fault`,
-`concurrent`, and `numerics` are submodules. Support default GC and `-gc none`.
+`property.v`, `model.v`, `exhaustive.v`) forms the root module `check`; `fuzz`,
+`fault`, `concurrent`, and `numerics` are submodules. Support default GC and
+`-gc none`.
 
 ## Read only what the change needs
 
@@ -35,8 +36,10 @@ Explicit-policy V verification and falsification library (pinned compiler in
 - **Manual-memory & concurrency safety (`-gc none`):** use plain function
   pointers + borrowed `voidptr` (no capturing closures or interface boxing).
   Make every owning type's `destroy()` idempotent (`PropertyReport.destroy`,
-  `ModelReport.destroy`, `fuzz.Case`, `fuzz.Corpus`, `fuzz.FuzzReport`,
-  `fault.FaultPlan`, `fault.FaultInjector`, `concurrent.History`,
+  `ModelReport.destroy`, `ExhaustiveSeqReport.destroy`,
+  `ExhaustivePairReport.destroy`, `ExhaustiveChunkSplitReport.destroy`,
+  `fuzz.Case`, `fuzz.Corpus`, `fuzz.FuzzReport`, `fault.FaultPlan`,
+  `fault.FaultInjector`, `concurrent.History`,
   `concurrent.LinearizabilityReport`, `concurrent.Schedule`,
   `concurrent.ScheduleReport`, `concurrent.ExplorationReport`). Destroy caught
   `IError` values via `errors.destroy_error(err)`. Set
