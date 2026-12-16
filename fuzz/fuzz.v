@@ -392,17 +392,44 @@ pub fn (c &Case) minimize(target Target, cfg MinimizeConfig) !(Case, MinimizeSta
 	mut attempts_run := 0
 	mut budget_exhausted := false
 
-	// Phase 1: ddmin chunk deletion.
+	// Phase 0: check empty input immediately so empty-crashing cases shrink in 1 attempt.
+	mut empty_tested_non_matching := false
+	if best_len > 0 && !budget_exhausted {
+		if attempts_run >= cfg.max_attempts || steps_succeeded >= cfg.max_steps {
+			budget_exhausted = true
+		} else {
+			attempts_run++
+			empty_out := target.func([]u8{}, target.user_data)
+			if outcome_matches_crash(empty_out, c.crash_code, cfg.crash_match)! {
+				best_len = 0
+				best_code = empty_out.error_code
+				best_cov = empty_out.coverage_hash
+				steps_succeeded++
+			} else {
+				empty_tested_non_matching = true
+			}
+		}
+	}
+
+	// Phase 1: Zeller ddmin chunk deletion (complement-first with circular resume + subset-on-stall).
 	mut n := 2
+	mut comp_start := 0
+	mut one_minimal_deleted := best_len == 0 || (best_len == 1 && empty_tested_non_matching)
 	for best_len >= 2 && !budget_exhausted {
 		mut made_progress := false
-		for chunk_idx := 0; chunk_idx < n; chunk_idx++ {
+		if comp_start >= n {
+			comp_start = 0
+		}
+		mut all_complements_checked := true
+		for off := 0; off < n; off++ {
 			if attempts_run >= cfg.max_attempts || steps_succeeded >= cfg.max_steps {
 				budget_exhausted = true
+				all_complements_checked = false
 				break
 			}
-			start := (chunk_idx * best_len) / n
-			end := ((chunk_idx + 1) * best_len) / n
+			chunk_idx := (comp_start + off) % n
+			start := int((u64(chunk_idx) * u64(best_len)) / u64(n))
+			end := int((u64(chunk_idx + 1) * u64(best_len)) / u64(n))
 			if end <= start {
 				continue
 			}
@@ -418,23 +445,65 @@ pub fn (c &Case) minimize(target Target, cfg MinimizeConfig) !(Case, MinimizeSta
 				best_cov = outcome.coverage_hash
 				steps_succeeded++
 				made_progress = true
-				if n > 2 {
-					n--
+				all_complements_checked = false
+				new_n := if n > 2 { n - 1 } else { 2 }
+				n = if new_n > best_len { best_len } else { new_n }
+				comp_start = if n > 0 { chunk_idx % n } else { 0 }
+				break
+			}
+		}
+		if budget_exhausted {
+			break
+		}
+		if !made_progress && n >= 3 {
+			for chunk_idx := 0; chunk_idx < n; chunk_idx++ {
+				if attempts_run >= cfg.max_attempts || steps_succeeded >= cfg.max_steps {
+					budget_exhausted = true
+					break
 				}
+				start := int((u64(chunk_idx) * u64(best_len)) / u64(n))
+				end := int((u64(chunk_idx + 1) * u64(best_len)) / u64(n))
+				cand_len := end - start
+				if cand_len <= 0 || cand_len == best_len {
+					continue
+				}
+				copy_slice_into(mut cand_buf, 0, best_buf[start..end])
+				attempts_run++
+				outcome := target.func(cand_buf[..cand_len], target.user_data)
+				if outcome_matches_crash(outcome, c.crash_code, cfg.crash_match)! {
+					copy_slice_into(mut best_buf, 0, cand_buf[..cand_len])
+					best_len = cand_len
+					best_code = outcome.error_code
+					best_cov = outcome.coverage_hash
+					steps_succeeded++
+					made_progress = true
+					n = 2
+					comp_start = 0
+					break
+				}
+			}
+			if budget_exhausted {
 				break
 			}
 		}
 		if !made_progress {
 			if n >= best_len {
+				if all_complements_checked {
+					one_minimal_deleted = true
+				}
 				break
 			}
-			next_n := n * 2
+			next_n := if n > best_len / 2 { best_len } else { n * 2 }
 			n = if next_n > best_len { best_len } else { next_n }
+			comp_start = 0
 		}
 	}
+	if !budget_exhausted && best_len <= 1 && empty_tested_non_matching {
+		one_minimal_deleted = true
+	}
 
-	// Phase 2: single-byte deletion.
-	for best_len > 0 && !budget_exhausted {
+	// Phase 2: single-byte deletion fallback (skipped when Phase 1 already proved 1-minimality).
+	for best_len > 0 && !budget_exhausted && !one_minimal_deleted {
 		mut deleted_any := false
 		for idx := 0; idx < best_len; idx++ {
 			if attempts_run >= cfg.max_attempts || steps_succeeded >= cfg.max_steps {

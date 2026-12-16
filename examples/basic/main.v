@@ -154,6 +154,29 @@ fn pct_invariant(_ int, _ &clock.ManualClock, user_data voidptr) bool {
 	return unsafe { *counter >= 0 }
 }
 
+fn ddmin_example_cb(cand []u8, _ voidptr) check.Verdict {
+	mut stage := 0
+	for b in cand {
+		if stage == 0 && b == u8(`A`) {
+			stage = 1
+		} else if stage == 1 && b == u8(`B`) {
+			return check.verdict_fail(72)
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn dpor_example_reset(_ check.Seed, _ voidptr) ! {}
+
+fn dpor_example_step(actor int, step int, _ &clock.ManualClock, _ voidptr) concurrent.DporStepResult {
+	st := if step >= 2 {
+		concurrent.ActorStepStatus.completed
+	} else {
+		concurrent.ActorStepStatus.yielded
+	}
+	return concurrent.dpor_step_access(st, u64(actor + 1), .write)
+}
+
 fn meta_negate(x f64, _ voidptr) !f64 {
 	return -x
 }
@@ -245,8 +268,28 @@ fn run_check_surface(seed check.Seed) ! {
 		chunk_rep.destroy()
 	}
 	assert chunk_rep.passed && chunk_rep.cases_run == 11
-	C.printf(c'check: seed round-trip ok, shrunk=%lld, model_accepted=%llu, exhaustive_pairs=%llu, chunk_splits=%llu\n',
-		prop_rep.counterexample, model_rep.accepted_steps, pair_rep.cases_run, chunk_rep.cases_run)
+
+	mut dd_in := []u8{len: 32, init: u8(`.`)}
+	dd_in[4] = u8(`A`)
+	dd_in[25] = u8(`B`)
+	defer {
+		unsafe { dd_in.free() }
+	}
+	mut dd_rep := check.ddmin_bytes(dd_in, check.DdminConfig{
+		max_evals:         128
+		max_steps:         64
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 64
+		max_cache_bytes:   4096
+	}, ddmin_example_cb, unsafe { nil })!
+	defer {
+		dd_rep.destroy()
+	}
+	assert dd_rep.is_one_minimal && dd_rep.minimized_len == 2
+	C.printf(c'check: seed round-trip ok, shrunk=%lld, model_accepted=%llu, exhaustive_pairs=%llu, chunk_splits=%llu, ddmin_len=%lld\n',
+		prop_rep.counterexample, model_rep.accepted_steps, pair_rep.cases_run, chunk_rep.cases_run,
+		i64(dd_rep.minimized_len))
 }
 
 fn run_fuzz_surface(seed check.Seed) ! {
@@ -410,8 +453,24 @@ fn run_concurrent_surface(seed check.Seed, wall clock.Timestamp) ! {
 		replay_rep.destroy()
 	}
 	assert replay_rep.passed && replay_rep.steps_run == sched_rep.steps_run
-	C.printf(c'concurrent: linearizable=%d, pct_steps=%d, replay_ok=1\n', int(lin_rep.linearizable),
-		sched_rep.steps_run)
+
+	mut dpor_rep := concurrent.explore_dpor(concurrent.DporConfig{
+		seed:            seed
+		actor_count:     3
+		max_steps:       9
+		max_schedules:   64
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 1000
+	}, dpor_example_reset, concurrent.dpor_always_enabled, dpor_example_step, unsafe { nil },
+		unsafe { nil }, unsafe { nil })!
+	defer {
+		dpor_rep.destroy()
+	}
+	assert dpor_rep.passed && dpor_rep.schedules_run == 1
+	C.printf(c'concurrent: linearizable=%d, pct_steps=%d, replay_ok=1, dpor_schedules=%lld\n',
+		int(lin_rep.linearizable), sched_rep.steps_run, i64(dpor_rep.schedules_run))
 }
 
 fn run_numerics_surface() ! {

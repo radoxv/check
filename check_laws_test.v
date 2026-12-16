@@ -1556,3 +1556,271 @@ fn test_exhaustive_chunk_splits_oracle_and_word_boundary_suite_law() {
 	}
 	assert wb128_rep.status == .passed && wb128_rep.cases_run == 3
 }
+
+// --- AC-72 Differential 1-Minimality & Non-Monotonic Laws ---
+
+struct LawScatteredBytesSpec {
+	tokens []u8
+	code   int
+}
+
+fn law_ddmin_scattered_bytes(cand []u8, ud voidptr) Verdict {
+	sp := unsafe { &LawScatteredBytesSpec(ud) }
+	mut ti := 0
+	for b in cand {
+		if b == sp.tokens[ti] {
+			ti++
+			if ti == sp.tokens.len {
+				return verdict_fail(sp.code)
+			}
+		}
+	}
+	return verdict_pass()
+}
+
+struct LawScatteredIdxSpec {
+	targets []int
+	code    int
+}
+
+fn law_ddmin_scattered_indices(indices []int, ud voidptr) Verdict {
+	sp := unsafe { &LawScatteredIdxSpec(ud) }
+	mut ti := 0
+	for idx in indices {
+		if idx == sp.targets[ti] {
+			ti++
+			if ti == sp.targets.len {
+				return verdict_fail(sp.code)
+			}
+		}
+	}
+	return verdict_pass()
+}
+
+// Non-monotonic predicate: fails iff 'A' is present AND count of 'C' is even.
+fn law_ddmin_non_monotonic(cand []u8, _ voidptr) Verdict {
+	mut has_a := false
+	mut c_count := 0
+	for b in cand {
+		if b == u8(`A`) {
+			has_a = true
+		} else if b == u8(`C`) {
+			c_count++
+		}
+	}
+	if has_a && (c_count % 2 == 0) {
+		return verdict_fail(717)
+	}
+	return verdict_pass()
+}
+
+fn oracle_verify_one_minimal_bytes(witness []u8, pred DdminBytesFn, ud voidptr, expected_code int) bool {
+	v0 := pred(witness, ud)
+	if v0.status != .fail || v0.failure_code != expected_code {
+		return false
+	}
+	if witness.len == 0 {
+		return true
+	}
+	mut sub := []u8{len: witness.len - 1}
+	defer {
+		unsafe { sub.free() }
+	}
+	for skip := 0; skip < witness.len; skip++ {
+		mut p := 0
+		for i := 0; i < witness.len; i++ {
+			if i != skip {
+				sub[p] = witness[i]
+				p++
+			}
+		}
+		vs := pred(sub, ud)
+		if vs.status == .fail && vs.failure_code == expected_code {
+			return false
+		}
+	}
+	return true
+}
+
+fn oracle_verify_one_minimal_indices(witness []int, pred DdminIndicesFn, ud voidptr, expected_code int) bool {
+	v0 := pred(witness, ud)
+	if v0.status != .fail || v0.failure_code != expected_code {
+		return false
+	}
+	if witness.len == 0 {
+		return true
+	}
+	mut sub := []int{len: witness.len - 1}
+	defer {
+		unsafe { sub.free() }
+	}
+	for skip := 0; skip < witness.len; skip++ {
+		mut p := 0
+		for i := 0; i < witness.len; i++ {
+			if i != skip {
+				sub[p] = witness[i]
+				p++
+			}
+		}
+		vs := pred(sub, ud)
+		if vs.status == .fail && vs.failure_code == expected_code {
+			return false
+		}
+	}
+	return true
+}
+
+fn test_law_ddmin_exact_one_minimality_and_non_monotonic() {
+	sizes := [64, 256, 1024]!
+	mut toks2 := []u8{len: 2}
+	toks2[0] = u8(`X`)
+	toks2[1] = u8(`Y`)
+	mut toks4 := []u8{len: 4}
+	toks4[0] = u8(`W`)
+	toks4[1] = u8(`X`)
+	toks4[2] = u8(`Y`)
+	toks4[3] = u8(`Z`)
+	defer {
+		unsafe {
+			toks2.free()
+			toks4.free()
+		}
+	}
+
+	for n in sizes {
+		for k_mode in 0 .. 2 {
+			toks := if k_mode == 0 { toks2 } else { toks4 }
+			mut inp := []u8{len: n, init: u8(`.`)}
+			mut targets := []int{len: toks.len}
+			for i := 0; i < toks.len; i++ {
+				pos := ((i + 1) * n) / (toks.len + 1)
+				inp[pos] = toks[i]
+				targets[i] = pos
+			}
+			sp_b := LawScatteredBytesSpec{
+				tokens: toks
+				code:   700 + k_mode
+			}
+			sp_i := LawScatteredIdxSpec{
+				targets: targets
+				code:    800 + k_mode
+			}
+			cfg_nocache := DdminConfig{
+				max_evals:    2048
+				max_steps:    2048
+				match_policy: .same_failure_code
+				dedup_policy: .disabled
+			}
+			cfg_cache := DdminConfig{
+				max_evals:         2048
+				max_steps:         2048
+				match_policy:      .same_failure_code
+				dedup_policy:      .exact_bounded
+				max_cache_entries: 512
+				max_cache_bytes:   262144
+			}
+			// Bytes: both .disabled and .exact_bounded must achieve exact 1-minimality.
+			mut rb1 := ddmin_bytes(inp, cfg_nocache, law_ddmin_scattered_bytes, &sp_b) or {
+				unsafe {
+					inp.free()
+					targets.free()
+				}
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			mut rb2 := ddmin_bytes(inp, cfg_cache, law_ddmin_scattered_bytes, &sp_b) or {
+				rb1.destroy()
+				unsafe {
+					inp.free()
+					targets.free()
+				}
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			mut rb3 := ddmin_bytes(inp, cfg_cache, law_ddmin_scattered_bytes, &sp_b) or {
+				rb1.destroy()
+				rb2.destroy()
+				unsafe {
+					inp.free()
+					targets.free()
+				}
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert rb1.status == .minimized_one_minimal && rb1.is_one_minimal
+			assert rb2.status == .minimized_one_minimal && rb2.is_one_minimal
+			assert rb1.minimized_len == toks.len && rb2.minimized_len == toks.len
+			assert rb2.evals_run <= rb1.evals_run
+			// Determinism: repeat run produces exact same stats & witness.
+			assert rb2.evals_run == rb3.evals_run && rb2.cache_hits == rb3.cache_hits
+			assert slice_eq_u8(rb1.witness, toks)
+			assert slice_eq_u8(rb2.witness, toks)
+			assert slice_eq_u8(rb3.witness, toks)
+			assert oracle_verify_one_minimal_bytes(rb1.witness, law_ddmin_scattered_bytes, &sp_b,
+				sp_b.code)
+			assert oracle_verify_one_minimal_bytes(rb2.witness, law_ddmin_scattered_bytes, &sp_b,
+				sp_b.code)
+
+			// Indices: exact 1-minimality on ascending index subset.
+			mut ri := ddmin_indices(n, cfg_cache, law_ddmin_scattered_indices, &sp_i) or {
+				rb1.destroy()
+				rb2.destroy()
+				rb3.destroy()
+				unsafe {
+					inp.free()
+					targets.free()
+				}
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert ri.status == .minimized_one_minimal && ri.is_one_minimal
+			assert ri.minimized_len == targets.len
+			for i := 0; i < targets.len; i++ {
+				assert ri.witness[i] == targets[i]
+			}
+			assert oracle_verify_one_minimal_indices(ri.witness, law_ddmin_scattered_indices,
+				&sp_i, sp_i.code)
+
+			rb1.destroy()
+			rb2.destroy()
+			rb3.destroy()
+			ri.destroy()
+			unsafe {
+				inp.free()
+				targets.free()
+			}
+		}
+	}
+
+	// Non-monotonic interference [C, ., ., A, ., ., C] shrinks past local [C, A, C] down to [A].
+	mut nm := []u8{len: 7, init: u8(`.`)}
+	nm[0] = u8(`C`)
+	nm[3] = u8(`A`)
+	nm[6] = u8(`C`)
+	defer {
+		unsafe { nm.free() }
+	}
+	mut r_nm := ddmin_bytes(nm, DdminConfig{
+		max_evals:         256
+		max_steps:         64
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 64
+		max_cache_bytes:   4096
+	}, law_ddmin_non_monotonic, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		r_nm.destroy()
+	}
+	assert r_nm.status == .minimized_one_minimal && r_nm.is_one_minimal
+	assert r_nm.minimized_len == 1 && r_nm.witness[0] == u8(`A`)
+	assert oracle_verify_one_minimal_bytes(r_nm.witness, law_ddmin_non_monotonic, unsafe { nil },
+		717)
+}

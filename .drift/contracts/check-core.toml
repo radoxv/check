@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "check-core"
-intent = "Verify reproducible Seed derivation and hex wire round-trip, fail-closed zero-value and unset-algorithm errors, error-atomic full-span sampling, strict well-founded shrinking, property falsification preserving exact failure codes, state-aware model shrinking with vacuous-transition rejection, and deterministic exhaustive small-alphabet sequence, pair, and chunk-split verification with overflow guards and direct index replay in root module check."
+intent = "Verify reproducible Seed derivation and hex wire round-trip, fail-closed zero-value and unset-algorithm errors, error-atomic full-span sampling, strict well-founded shrinking, property falsification preserving exact failure codes, state-aware model shrinking with vacuous-transition rejection, deterministic exhaustive small-alphabet sequence, pair, and chunk-split verification with overflow guards and direct index replay, and bounded deterministic Zeller ddmin delta debugging with exact 1-minimality certification and exact content-verified deduplication in root module check."
 
 [use]
 profile = "check-api@1"
@@ -180,6 +180,47 @@ then.status = "falsified"
 then.int_output = 11
 then.int_secondary = 3
 then.witness_ids = [3]
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.ddmin-config-baseline-and-unset-verdict-rejected]
+at = ["unit"]
+writes = []
+when.operation = "ddmin_fail_closed"
+then.ok = false
+then.error_code = "40011"
+then.category = "invalid_input"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.ddmin-bytes-one-minimal-exact-cache-and-non-monotonic]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "ddmin_bytes_one_minimal"
+when.text_arg = "XYZ"
+when.int_input = 128
+when.int_arg = 720
+then.ok = true
+then.error_code = ""
+then.status = "minimized_one_minimal"
+then.text_output = "XYZ"
+then.int_output = 3
+then.int_secondary = 720
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.ddmin-indices-one-minimal-and-budget-exhausted]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "ddmin_indices_and_budget"
+when.int_input = 32
+when.int_arg = 1
+then.ok = true
+then.error_code = ""
+then.status = "budget_exhausted"
+then.witness_ids = [5, 21]
+then.int_output = 2
+then.int_secondary = 1
 then.bool_output = true
 then.bool_secondary = true
 

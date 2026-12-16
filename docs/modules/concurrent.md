@@ -24,6 +24,9 @@ Note: V 0.5.3 requires single-character generic parameter names (`S`, `I`, `O`).
 
 ```v
 pub const max_linearizability_ops = 64
+pub const max_dpor_actors = 64
+pub const max_dpor_step_accesses = 8
+pub const max_dpor_steps = 1024
 
 pub const err_invalid_config = 40301        // .invalid_input
 pub const err_uninitialized = 40302         // .invalid_input
@@ -367,12 +370,195 @@ pub fn run_stress[I, O](mut parent_ctx bctx.Context, cfg StressConfig, op_fn Str
   `History[I, O]`, and returns the failure (`err_stress_failed` `40311` or
   context cancellation). Zero deadlocks, zero orphan threads, zero leaks.
 
+### 4. Stateful Source-DPOR + Sleep Sets Exploration (`concurrent/dpor.v`)
+
+Iterative Dynamic Partial Order Reduction with a pre-allocated DFS workspace
+(Flanagan-Godefroid POPL 2005 + Abdulla et al. Source-DPOR POPL 2014 +
+sleep-snapshot race detection) over explicit shared-resource and blocking
+dependency declarations (zero per-step workspace allocations; prefix replay
+resets the runner-owned `ManualClock`):
+
+```v
+pub enum AccessKind {
+	unset
+	read
+	write
+	opaque
+}
+
+pub struct ResourceAccess {
+pub:
+	resource_id u64
+	kind        AccessKind
+}
+
+pub enum StepEffect {
+	unset
+	local_pure
+	resource_list
+	opaque_global
+}
+
+pub enum DporAvailability {
+	unset
+	enabled
+	blocked
+}
+
+pub struct DporProbeResult {
+pub:
+	availability DporAvailability
+	block_effect StepEffect
+	access_count int
+	accesses     [max_dpor_step_accesses]ResourceAccess
+}
+
+pub struct DporStepResult {
+pub:
+	status       ActorStepStatus
+	advance_ns   u64
+	error_code   int
+	effect       StepEffect
+	access_count int
+	accesses     [max_dpor_step_accesses]ResourceAccess
+}
+
+pub enum DporReductionPolicy {
+	unset
+	exhaustive_none
+	dpor_sleep_sets
+}
+
+pub enum DporStopPolicy {
+	unset
+	stop_on_first_violation
+	explore_all
+}
+
+pub enum DporStatus {
+	unset
+	completed_all
+	found_violation
+	inconclusive_budget
+}
+
+pub type DporProbeFn = fn (actor_id int, actor_step int, clk &clock.ManualClock, user_data voidptr) DporProbeResult
+pub type DporStepFn = fn (actor_id int, actor_step int, clk &clock.ManualClock, user_data voidptr) DporStepResult
+pub type DporTerminalFn = fn (status ScheduleStatus, steps_run int, clk &clock.ManualClock, user_data voidptr)
+
+pub struct DporConfig {
+pub:
+	seed            check.Seed
+	actor_count     int
+	max_steps       int
+	max_schedules   int
+	reduction       DporReductionPolicy
+	stop_policy     DporStopPolicy
+	initial_wall    clock.Timestamp
+	initial_mono_ns u64
+}
+
+pub struct DporTrace {
+pub:
+	seed            check.Seed
+	actor_count     int
+	max_steps       int
+	initial_wall    clock.Timestamp
+	initial_mono_ns u64
+	terminal_status ScheduleStatus
+	failed_actor    int
+	failure_code    int
+	final_mono_ns   u64
+pub mut:
+	choices []ScheduleChoice
+}
+
+pub fn (mut t DporTrace) destroy()
+
+pub struct DporReplayResult {
+pub:
+	status           ScheduleStatus
+	passed           bool
+	steps_run        int
+	actors_completed int
+	failed_actor     int
+	failure_code     int
+	final_mono_ns    u64
+}
+
+pub struct DporReport {
+pub:
+	status                DporStatus
+	passed                bool
+	budget_exhausted      bool
+	schedules_run         int
+	steps_executed        u64
+	sleep_pruned          u64
+	deadlocks_found       int
+	violations_found      int
+	step_budget_exhausted int
+	has_failing_trace     bool
+pub mut:
+	failing_trace DporTrace
+}
+
+pub fn (mut r DporReport) destroy()
+
+pub fn (c DporConfig) validate() !
+
+pub fn dpor_enabled() DporProbeResult
+pub fn dpor_blocked_opaque() DporProbeResult
+pub fn dpor_blocked_access(resource_id u64, kind AccessKind) DporProbeResult
+pub fn dpor_always_enabled(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporProbeResult
+pub fn dpor_step_local(status ActorStepStatus, advance_ns u64, error_code int) DporStepResult
+pub fn dpor_step_opaque(status ActorStepStatus, advance_ns u64, error_code int) DporStepResult
+pub fn dpor_step_access(status ActorStepStatus, resource_id u64, kind AccessKind) DporStepResult
+pub fn dpor_step_access2(status ActorStepStatus, a ResourceAccess, b ResourceAccess) DporStepResult
+
+pub fn explore_dpor(cfg DporConfig, reset_fn ResetStateFn, probe_fn DporProbeFn, step_fn DporStepFn, inv_fn InvariantFn, terminal_fn DporTerminalFn, user_data voidptr) !DporReport
+pub fn replay_dpor_trace(trace &DporTrace, reset_fn ResetStateFn, probe_fn DporProbeFn, step_fn DporStepFn, inv_fn InvariantFn, user_data voidptr) !DporReplayResult
+```
+
+- **Fail-closed dependency declarations & guard-read contract:** Zero-value
+  `.unset` availability, `StepEffect`, or `AccessKind`, blocked `.local_pure`
+  probes, out-of-range `access_count`, or invalid configs fail closed
+  immediately (`err_invalid_config` / `err_invalid_operation`). Unknown or
+  unmodeled side effects (`.opaque_global`, `AccessKind.opaque` checked even
+  against `.local_pure`), virtual clock writes (`advance_ns > 0`), terminal
+  failing/invariant-violating steps, and enabling/disabling edges are
+  conservatively treated as conflicting with every other actor's steps. Whenever
+  `probe_fn` guards an actor's enabledness on a shared resource `g`, BOTH the
+  `.blocked` probe and the `.enabled` executed step MUST include `(g, .read)`
+  (or `.write` / `.opaque_global`) in their declared accesses.
+- **Prefix replay, divergence detection & single-owner `DporTrace`:**
+  Backtracking resets model state via `reset_fn(cfg.seed, user_data)`, replays
+  `trace[0..depth-1]` verifying availability, step outcome, `advance_ns`,
+  `virtual_ns`, `effect`, `accesses`, and `inv_fn` on every prefix step, and
+  re-verifies the full `enabled_mask` on initialized frames; any observed
+  divergence fails closed with `err_replay_divergence` (`40310`). Pass
+  `&rep.failing_trace` by pointer to `replay_dpor_trace` (never shallow-copy
+  and destroy `failing_trace` separately from `rep.destroy()`).
+- **Budget honesty:** Reaching `max_schedules` or truncating any trace at
+  `max_steps` sets `budget_exhausted = true` and returns `.inconclusive_budget`
+  (when 0 violations were found) rather than `.completed_all`.
+
 ## Epistemic Limits
 
 - Bounded WGL linearizability verifies only the recorded `History` (up to
   `max_linearizability_ops` operations and `max_search_steps`); passing does
   not prove linearizability for all executions or weak memory models (ARM/x86
   store-buffer reorderings require real multi-core stress and TSan runs).
-- Controlled cooperative scheduling does not substitute for real multi-threaded
-  execution under `run_stress` and `make tsan`.
+- Controlled cooperative scheduling and Source-DPOR do not substitute for real
+  multi-threaded execution under `run_stress` and `make tsan`.
+- **DPOR completeness contract:** Without budget truncation (`budget_exhausted
+  == false`), `.dpor_sleep_sets` (which also races events against transitions
+  suppressed in inherited sleep sets) is designed to preserve reachable
+  terminal/deadlock states and local assertion failures relative to
+  `.exhaustive_none` **provided** `reset_fn`/`probe_fn`/`step_fn` are pure and
+  deterministic and every shared resource read, written, inspected by an enabled
+  guard, or awaited while blocked is accurately declared (or conservatively
+  tagged `.opaque_global`). An ephemeral intermediate `inv_fn` predicate
+  spanning two *disjoint* resources requires declaring a shared conflict or
+  `.opaque_global` to remain observable to DPOR; dynamic conditional models
+  beyond verified finite suites remain subject to these dependency assumptions.
 - Fairness and general liveness cannot be proved by bounded step budgets.

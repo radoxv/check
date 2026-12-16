@@ -120,6 +120,93 @@ fn drift_ex_chunk_discard_all(_ []u8, _ []int, _ voidptr) check.Verdict {
 	return check.verdict_discard()
 }
 
+struct DriftDdminSpec {
+	tokens []u8
+	code   int
+}
+
+fn drift_ddmin_pass(_ []u8, _ voidptr) check.Verdict {
+	return check.verdict_pass()
+}
+
+fn drift_ddmin_unset(_ []u8, _ voidptr) check.Verdict {
+	return check.Verdict{}
+}
+
+fn drift_ddmin_tokens(cand []u8, ud voidptr) check.Verdict {
+	sp := unsafe { &DriftDdminSpec(ud) }
+	mut ti := 0
+	for b in cand {
+		if b == sp.tokens[ti] {
+			ti++
+			if ti == sp.tokens.len {
+				return check.verdict_fail(sp.code)
+			}
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ddmin_non_mono(cand []u8, _ voidptr) check.Verdict {
+	mut has_a := false
+	mut c_count := 0
+	for b in cand {
+		if b == u8(`A`) {
+			has_a = true
+		} else if b == u8(`C`) {
+			c_count++
+		}
+	}
+	if has_a && (c_count % 2 == 0) {
+		return check.verdict_fail(717)
+	}
+	return check.verdict_pass()
+}
+
+fn drift_ddmin_indices_pair(indices []int, _ voidptr) check.Verdict {
+	mut has5 := false
+	mut has21 := false
+	for idx in indices {
+		if idx == 5 {
+			has5 = true
+		} else if idx == 21 {
+			has21 = true
+		}
+	}
+	if has5 && has21 {
+		return check.verdict_fail(725)
+	}
+	return check.verdict_pass()
+}
+
+fn drift_verify_one_min_bytes(w []u8, pred check.DdminBytesFn, ud voidptr, code int) bool {
+	v0 := pred(w, ud)
+	if v0.status != .fail || v0.failure_code != code {
+		return false
+	}
+	if w.len == 0 {
+		return true
+	}
+	mut sub := []u8{len: w.len - 1}
+	defer {
+		unsafe { sub.free() }
+	}
+	for skip := 0; skip < w.len; skip++ {
+		mut p := 0
+		for i := 0; i < w.len; i++ {
+			if i != skip {
+				sub[p] = w[i]
+				p++
+			}
+		}
+		vs := pred(sub, ud)
+		if vs.status == .fail && vs.failure_code == code {
+			return false
+		}
+	}
+	return true
+}
+
 fn u64_dist_i64(a i64, b i64) u64 {
 	return if a > b { u64(a) - u64(b) } else { u64(b) - u64(a) }
 }
@@ -659,6 +746,138 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				&& rep_vac.discards == rep_vac.total_cases
 			observed_writes = ['state', 'out']
 		}
+		'ddmin_fail_closed' {
+			mut cfg_ok := false
+			if _ := (check.DdminConfig{}).validate() {
+			} else {
+				cfg_ok = errors.code_of(err) == check.err_invalid_config
+				errors.destroy_error(err)
+			}
+			valid_cfg := check.DdminConfig{
+				max_evals:    32
+				max_steps:    32
+				match_policy: .same_failure_code
+				dedup_policy: .disabled
+			}
+			mut buf := []u8{len: 4, init: u8(`a`)}
+			defer {
+				unsafe { buf.free() }
+			}
+			mut base_ok := false
+			if mut r := check.ddmin_bytes(buf, valid_cfg, drift_ddmin_pass, unsafe { nil }) {
+				r.destroy()
+			} else {
+				base_ok = errors.code_of(err) == check.err_invalid_input
+				errors.destroy_error(err)
+			}
+			mut neg_ok := false
+			if mut r := check.ddmin_indices(-1, valid_cfg, drift_ddmin_indices_pair, unsafe { nil }) {
+				r.destroy()
+			} else {
+				neg_ok = errors.code_of(err) == check.err_invalid_range
+				errors.destroy_error(err)
+			}
+			bool_out = cfg_ok && base_ok
+			bool_sec = neg_ok
+			if mut r := check.ddmin_bytes(buf, valid_cfg, drift_ddmin_unset, unsafe { nil }) {
+				r.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'ddmin_bytes_one_minimal' {
+			toks_str := ctx.when_str(case_id, 'text_arg')!
+			n := int(ctx.when_int(case_id, 'int_input')!)
+			fail_code := int(ctx.when_int(case_id, 'int_arg')!)
+			mut toks := []u8{len: toks_str.len}
+			for i in 0 .. toks_str.len {
+				toks[i] = toks_str[i]
+			}
+			mut inp := []u8{len: n, init: u8(`.`)}
+			for i := 0; i < toks.len; i++ {
+				pos := ((i + 1) * n) / (toks.len + 1)
+				inp[pos] = toks[i]
+			}
+			mut nm := []u8{len: 7, init: u8(`.`)}
+			nm[0] = u8(`C`)
+			nm[3] = u8(`A`)
+			nm[6] = u8(`C`)
+			defer {
+				unsafe {
+					toks.free()
+					inp.free()
+					nm.free()
+				}
+			}
+			sp := DriftDdminSpec{
+				tokens: toks
+				code:   fail_code
+			}
+			cfg := check.DdminConfig{
+				max_evals:         1024
+				max_steps:         256
+				match_policy:      .same_failure_code
+				dedup_policy:      .exact_bounded
+				max_cache_entries: 256
+				max_cache_bytes:   65536
+			}
+			mut rep := check.ddmin_bytes(inp, cfg, drift_ddmin_tokens, voidptr(&sp))!
+			defer {
+				rep.destroy()
+			}
+			mut r_nm := check.ddmin_bytes(nm, cfg, drift_ddmin_non_mono, unsafe { nil })!
+			defer {
+				r_nm.destroy()
+			}
+			status = rep.status.str()
+			text_out = rep.witness.bytestr()
+			int_out = i64(rep.minimized_len)
+			int_sec = i64(rep.failure_code)
+			bool_out = rep.is_one_minimal && !rep.budget_exhausted && rep.cache_hits > 0
+				&& drift_verify_one_min_bytes(rep.witness, drift_ddmin_tokens, voidptr(&sp),
+					fail_code)
+			bool_sec = r_nm.is_one_minimal && r_nm.minimized_len == 1
+				&& r_nm.witness[0] == u8(`A`)
+			observed_writes = ['state', 'out']
+		}
+		'ddmin_indices_and_budget' {
+			count := int(ctx.when_int(case_id, 'int_input')!)
+			tight_evals := int(ctx.when_int(case_id, 'int_arg')!)
+			mut rep := check.ddmin_indices(count, check.DdminConfig{
+				max_evals:         512
+				max_steps:         128
+				match_policy:      .same_failure_code
+				dedup_policy:      .exact_bounded
+				max_cache_entries: 128
+				max_cache_bytes:   32768
+			}, drift_ddmin_indices_pair, unsafe { nil })!
+			defer {
+				rep.destroy()
+			}
+			mut rep_bud := check.ddmin_indices(count, check.DdminConfig{
+				max_evals:    tight_evals
+				max_steps:    64
+				match_policy: .same_failure_code
+				dedup_policy: .disabled
+			}, drift_ddmin_indices_pair, unsafe { nil })!
+			defer {
+				rep_bud.destroy()
+			}
+			for w in rep.witness {
+				witness_ids << json2.Any(w)
+			}
+			status = rep_bud.status.str()
+			int_out = i64(rep.minimized_len)
+			int_sec = i64(rep_bud.evals_run)
+			bool_out = rep.status == .minimized_one_minimal && rep.is_one_minimal
+				&& !rep.budget_exhausted && rep.failure_code == 725
+			bool_sec = rep_bud.budget_exhausted && !rep_bud.is_one_minimal
+				&& rep_bud.evals_run == tight_evals
+			observed_writes = ['state', 'out']
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -746,6 +965,9 @@ fn test_check_core_contract() ! {
 		'exhaustive-seq-minimal-counterexample-and-decode',
 		'exhaustive-pairs-total-len-minimal-and-budget',
 		'exhaustive-chunk-splits-minimal-cuts-and-all-discarded',
+		'ddmin-config-baseline-and-unset-verdict-rejected',
+		'ddmin-bytes-one-minimal-exact-cache-and-non-monotonic',
+		'ddmin-indices-one-minimal-and-budget-exhausted',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'check-core'

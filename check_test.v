@@ -11,7 +11,7 @@ fn expect_err_code(err IError, expected_code int) {
 }
 
 fn test_seed_basics_and_fail_closed() {
-	assert version == '0.2.0'
+	assert version == '0.3.0'
 	assert seed_text_max_len == 49
 
 	zero := Seed{}
@@ -2472,4 +2472,403 @@ fn test_exhaustive_seq_len_cap_overlap_and_fast_chunk_decode() {
 		return
 	}
 	assert k2 == 2 && big_cuts[0] == 99_999_998 && big_cuts[1] == 99_999_999
+}
+
+// --- AC-72 Zeller ddmin unit tests ---
+
+fn ddmin_pass_bytes(_ []u8, _ voidptr) Verdict {
+	return verdict_pass()
+}
+
+fn ddmin_unset_bytes(_ []u8, _ voidptr) Verdict {
+	return Verdict{}
+}
+
+fn ddmin_unset_on_short_bytes(cand []u8, _ voidptr) Verdict {
+	if cand.len <= 1 {
+		return Verdict{}
+	}
+	return verdict_fail(501)
+}
+
+fn ddmin_empty_fails_bytes(_ []u8, _ voidptr) Verdict {
+	return verdict_fail(502)
+}
+
+fn ddmin_two_codes_bytes(cand []u8, _ voidptr) Verdict {
+	mut has_aa := false
+	for i := 0; i + 1 < cand.len; i++ {
+		if cand[i] == u8(`A`) && cand[i + 1] == u8(`A`) {
+			has_aa = true
+			break
+		}
+	}
+	if !has_aa {
+		return verdict_pass()
+	}
+	if cand.len >= 6 {
+		return verdict_fail(100)
+	}
+	return verdict_fail(200)
+}
+
+fn ddmin_pass_indices(_ []int, _ voidptr) Verdict {
+	return verdict_pass()
+}
+
+fn ddmin_unset_indices(_ []int, _ voidptr) Verdict {
+	return Verdict{}
+}
+
+fn ddmin_indices_need_pair(indices []int, _ voidptr) Verdict {
+	mut has3 := false
+	mut has11 := false
+	for idx in indices {
+		if idx == 3 {
+			has3 = true
+		} else if idx == 11 {
+			has11 = true
+		}
+	}
+	if has3 && has11 {
+		return verdict_fail(611)
+	}
+	return verdict_pass()
+}
+
+fn test_ddmin_config_validation_and_fail_closed() {
+	bad_cfgs := [
+		DdminConfig{
+			max_evals:    0
+			max_steps:    4
+			match_policy: .any_fail
+			dedup_policy: .disabled
+		},
+		DdminConfig{
+			max_evals:    4
+			max_steps:    0
+			match_policy: .any_fail
+			dedup_policy: .disabled
+		},
+		DdminConfig{
+			max_evals:    4
+			max_steps:    4
+			match_policy: .unset
+			dedup_policy: .disabled
+		},
+		DdminConfig{
+			max_evals:    4
+			max_steps:    4
+			match_policy: .any_fail
+			dedup_policy: .unset
+		},
+		DdminConfig{
+			max_evals:         4
+			max_steps:         4
+			match_policy:      .any_fail
+			dedup_policy:      .disabled
+			max_cache_entries: 1
+		},
+		DdminConfig{
+			max_evals:       4
+			max_steps:       4
+			match_policy:    .any_fail
+			dedup_policy:    .disabled
+			max_cache_bytes: 16
+		},
+		DdminConfig{
+			max_evals:         4
+			max_steps:         4
+			match_policy:      .any_fail
+			dedup_policy:      .exact_bounded
+			max_cache_entries: 0
+			max_cache_bytes:   64
+		},
+		DdminConfig{
+			max_evals:         4
+			max_steps:         4
+			match_policy:      .any_fail
+			dedup_policy:      .exact_bounded
+			max_cache_entries: 16
+			max_cache_bytes:   0
+		},
+	]!
+	for bcfg in bad_cfgs {
+		if _ := bcfg.validate() {
+			assert false
+		} else {
+			expect_err_code(err, err_invalid_config)
+		}
+	}
+	over_cfg := DdminConfig{
+		max_evals:         4
+		max_steps:         4
+		match_policy:      .any_fail
+		dedup_policy:      .exact_bounded
+		max_cache_entries: max_ddmin_cache_entries + 1
+		max_cache_bytes:   64
+	}
+	if _ := over_cfg.validate() {
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+
+	ok_cfg := DdminConfig{
+		max_evals:    64
+		max_steps:    64
+		match_policy: .same_failure_code
+		dedup_policy: .disabled
+	}
+	mut sample := []u8{len: 4, init: u8(`x`)}
+	defer {
+		unsafe { sample.free() }
+	}
+	// Nil predicate
+	if mut r := ddmin_bytes(sample, ok_cfg, unsafe { nil }, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	if mut r := ddmin_indices(4, ok_cfg, unsafe { nil }, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_config)
+	}
+	// Negative / oversized item_count
+	if mut r := ddmin_indices(-1, ok_cfg, ddmin_pass_indices, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_range)
+	}
+	if mut r := ddmin_indices(max_ddmin_input_len + 1, ok_cfg, ddmin_pass_indices, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_limit_exceeded)
+	}
+	// Baseline does not fail -> err_invalid_input
+	if mut r := ddmin_bytes(sample, ok_cfg, ddmin_pass_bytes, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if mut r := ddmin_indices(4, ok_cfg, ddmin_pass_indices, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	// Unset verdict on baseline and mid-run -> err_invalid_verdict (0 leaks)
+	if mut r := ddmin_bytes(sample, ok_cfg, ddmin_unset_bytes, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+	if mut r := ddmin_bytes(sample, ok_cfg, ddmin_unset_on_short_bytes, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+	if mut r := ddmin_indices(4, ok_cfg, ddmin_unset_indices, unsafe { nil }) {
+		r.destroy()
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_verdict)
+	}
+
+	// Empty input failing baseline is immediately 1-minimal in 1 eval.
+	mut rempty := ddmin_bytes([]u8{}, ok_cfg, ddmin_empty_fails_bytes, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rempty.status == .minimized_one_minimal
+	assert rempty.is_one_minimal && !rempty.budget_exhausted
+	assert rempty.evals_run == 1 && rempty.minimized_len == 0 && rempty.failure_code == 502
+	rempty.destroy()
+	rempty.destroy()
+
+	// Non-empty input where empty fails shrinks in 2 evals (baseline + empty).
+	mut rempty2 := ddmin_bytes(sample, ok_cfg, ddmin_empty_fails_bytes, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rempty2.status == .minimized_one_minimal
+	assert rempty2.is_one_minimal && rempty2.minimized_len == 0 && rempty2.evals_run == 2
+	assert rempty2.steps_succeeded == 1
+	rempty2.destroy()
+	rempty2.destroy()
+}
+
+fn test_ddmin_bytes_and_indices_match_policies_and_budget() {
+	mut inp := []u8{len: 10, init: u8(`z`)}
+	inp[3] = u8(`A`)
+	inp[4] = u8(`A`)
+	defer {
+		unsafe { inp.free() }
+	}
+	// same_failure_code preserves code 100 (requires len >= 6).
+	mut r_same := ddmin_bytes(inp, DdminConfig{
+		max_evals:         256
+		max_steps:         64
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 128
+		max_cache_bytes:   4096
+	}, ddmin_two_codes_bytes, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_same.status == .minimized_one_minimal && r_same.is_one_minimal
+	assert r_same.minimized_len == 6 && r_same.failure_code == 100
+	assert ddmin_two_codes_bytes(r_same.witness, unsafe { nil }).failure_code == 100
+	r_same.destroy()
+	r_same.destroy()
+
+	// any_fail shrinks all the way to "AA" (len 2, code 200).
+	mut r_any := ddmin_bytes(inp, DdminConfig{
+		max_evals:         256
+		max_steps:         64
+		match_policy:      .any_fail
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 128
+		max_cache_bytes:   4096
+	}, ddmin_two_codes_bytes, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_any.status == .minimized_one_minimal && r_any.is_one_minimal
+	assert r_any.minimized_len == 2 && r_any.failure_code == 200
+	assert r_any.witness[0] == u8(`A`) && r_any.witness[1] == u8(`A`)
+	r_any.destroy()
+
+	// Tight max_evals = 1 returns honest .budget_exhausted and never exceeds max_evals.
+	mut r_bud1 := ddmin_bytes(inp, DdminConfig{
+		max_evals:    1
+		max_steps:    64
+		match_policy: .any_fail
+		dedup_policy: .disabled
+	}, ddmin_two_codes_bytes, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_bud1.status == .budget_exhausted && !r_bud1.is_one_minimal && r_bud1.budget_exhausted
+	assert r_bud1.evals_run == 1 && r_bud1.minimized_len == 10
+	r_bud1.destroy()
+
+	// Tight max_steps = 1 stops after 1 shrink step with honest .budget_exhausted.
+	mut r_st1 := ddmin_indices(16, DdminConfig{
+		max_evals:         256
+		max_steps:         1
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 64
+		max_cache_bytes:   4096
+	}, ddmin_indices_need_pair, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_st1.status == .budget_exhausted && !r_st1.is_one_minimal && r_st1.budget_exhausted
+	assert r_st1.steps_succeeded == 1 && r_st1.minimized_len < 16
+	assert ddmin_indices_need_pair(r_st1.witness, unsafe { nil }).status == .fail
+	r_st1.destroy()
+
+	// Unconstrained ddmin_indices finds exact 1-minimal witness [3, 11].
+	mut r_idx := ddmin_indices(16, DdminConfig{
+		max_evals:         256
+		max_steps:         64
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 64
+		max_cache_bytes:   4096
+	}, ddmin_indices_need_pair, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_idx.status == .minimized_one_minimal && r_idx.is_one_minimal
+	assert r_idx.minimized_len == 2 && r_idx.witness[0] == 3 && r_idx.witness[1] == 11
+	assert r_idx.failure_code == 611
+	r_idx.destroy()
+	r_idx.destroy()
+}
+
+fn test_ddmin_exact_cache_forced_hash_collision() {
+	mut bcache := new_ddmin_byte_cache(8, 256) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		bcache.destroy()
+	}
+	mut a := []u8{len: 3}
+	a[0] = u8(`a`)
+	a[1] = u8(`b`)
+	a[2] = u8(`c`)
+	mut b := []u8{len: 3}
+	b[0] = u8(`x`)
+	b[1] = u8(`y`)
+	b[2] = u8(`z`)
+	defer {
+		unsafe {
+			a.free()
+			b.free()
+		}
+	}
+	forced_hash := u64(0xdeadbeefcafebabe)
+	bcache.insert(a, forced_hash, true, 101)
+	// Different bytes with identical hash MUST miss (zero hash-collision false hits).
+	_, _, hit_b := bcache.lookup(b, forced_hash)
+	assert !hit_b
+	// Same bytes with same hash MUST hit with exact metadata.
+	m_a, c_a, hit_a := bcache.lookup(a, forced_hash)
+	assert hit_a && m_a && c_a == 101
+	// Insert colliding key and verify both coexist independently.
+	bcache.insert(b, forced_hash, false, 0)
+	m_a2, c_a2, hit_a2 := bcache.lookup(a, forced_hash)
+	m_b2, c_b2, hit_b2 := bcache.lookup(b, forced_hash)
+	assert hit_a2 && m_a2 && c_a2 == 101
+	assert hit_b2 && !m_b2 && c_b2 == 0
+
+	mut icache := new_ddmin_index_cache(8, 256) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		icache.destroy()
+	}
+	mut ia := []int{len: 2}
+	ia[0] = 1
+	ia[1] = 2
+	mut ib := []int{len: 2}
+	ib[0] = 3
+	ib[1] = 4
+	defer {
+		unsafe {
+			ia.free()
+			ib.free()
+		}
+	}
+	icache.insert(ia, forced_hash, true, 202)
+	_, _, hit_ib := icache.lookup(ib, forced_hash)
+	assert !hit_ib
+	icache.insert(ib, forced_hash, false, 0)
+	mi_a, ci_a, hit_ia := icache.lookup(ia, forced_hash)
+	mi_b, ci_b, hit_ib2 := icache.lookup(ib, forced_hash)
+	assert hit_ia && mi_a && ci_a == 202
+	assert hit_ib2 && !mi_b && ci_b == 0
 }

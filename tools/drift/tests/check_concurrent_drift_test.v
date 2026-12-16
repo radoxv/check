@@ -100,6 +100,223 @@ fn stress_counter_op(mut _ bctx.Context, worker_id int, _ int, mut _ random.Rng,
 	hist.record_return(h, 0)!
 }
 
+struct DriftDporModel {
+	mode          int
+	ops_per_actor int
+mut:
+	calls        int
+	flip_on_call int
+	regs         [8]int
+	lock_a       int
+	lock_b       int
+	states       []u64
+}
+
+fn (mut m DriftDporModel) add_state(h u64) {
+	for x in m.states {
+		if x == h {
+			return
+		}
+	}
+	mut next := []u64{len: m.states.len + 1}
+	for i := 0; i < m.states.len; i++ {
+		next[i] = m.states[i]
+	}
+	next[m.states.len] = h
+	if m.states.cap > 0 {
+		unsafe { m.states.free() }
+	}
+	m.states = next
+}
+
+fn (mut m DriftDporModel) destroy_states() {
+	if m.states.cap > 0 {
+		unsafe { m.states.free() }
+	}
+	m.states = []u64{}
+}
+
+fn drift_dpor_sets_eq(a []u64, b []u64) bool {
+	if a.len != b.len {
+		return false
+	}
+	for x in a {
+		mut found := false
+		for y in b {
+			if x == y {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+fn drift_dpor_reset(_ check.Seed, ud voidptr) ! {
+	mut m := unsafe { &DriftDporModel(ud) }
+	for i := 0; i < 8; i++ {
+		m.regs[i] = 0
+	}
+	m.lock_a = -1
+	m.lock_b = -1
+}
+
+fn drift_dpor_probe_bad_blocked(_ int, _ int, _ &clock.ManualClock, _ voidptr) concurrent.DporProbeResult {
+	return concurrent.DporProbeResult{
+		availability: .blocked
+		block_effect: .local_pure
+	}
+}
+
+fn drift_dpor_step_unset(_ int, _ int, _ &clock.ManualClock, _ voidptr) concurrent.DporStepResult {
+	return concurrent.DporStepResult{
+		status: .completed
+	}
+}
+
+fn drift_dpor_step_nondet(actor int, _ int, _ &clock.ManualClock, ud voidptr) concurrent.DporStepResult {
+	mut m := unsafe { &DriftDporModel(ud) }
+	m.calls++
+	if m.calls == m.flip_on_call {
+		return concurrent.dpor_step_access(.completed, 999, .write)
+	}
+	m.regs[0] = actor + 1
+	return concurrent.dpor_step_access(.completed, 1, .write)
+}
+
+fn drift_dpor_probe(actor int, step int, _ &clock.ManualClock, ud voidptr) concurrent.DporProbeResult {
+	m := unsafe { &DriftDporModel(ud) }
+	if m.mode == 1 {
+		if actor == 2 {
+			return concurrent.dpor_enabled()
+		}
+		if actor == 0 {
+			if step == 0 {
+				return if m.lock_a == -1 {
+					concurrent.dpor_enabled()
+				} else {
+					concurrent.dpor_blocked_access(1, .write)
+				}
+			}
+			if step == 1 {
+				return if m.lock_b == -1 {
+					concurrent.dpor_enabled()
+				} else {
+					concurrent.dpor_blocked_access(2, .write)
+				}
+			}
+			return concurrent.dpor_enabled()
+		}
+		if step == 0 {
+			return if m.lock_b == -1 {
+				concurrent.dpor_enabled()
+			} else {
+				concurrent.dpor_blocked_access(2, .write)
+			}
+		}
+		if step == 1 {
+			return if m.lock_a == -1 {
+				concurrent.dpor_enabled()
+			} else {
+				concurrent.dpor_blocked_access(1, .write)
+			}
+		}
+	}
+	return concurrent.dpor_enabled()
+}
+
+fn drift_dpor_step(actor int, step int, _ &clock.ManualClock, ud voidptr) concurrent.DporStepResult {
+	mut m := unsafe { &DriftDporModel(ud) }
+	if m.mode == 0 {
+		// 3xK partial(last op shared)
+		shared := step == m.ops_per_actor - 1
+		res_id := if shared { u64(100) } else { u64(actor + 1) }
+		if shared {
+			m.regs[7] = m.regs[7] * 31 + (actor + 1) * 7 + step
+		} else {
+			m.regs[actor] += step + 1
+		}
+		st := if step + 1 >= m.ops_per_actor {
+			concurrent.ActorStepStatus.completed
+		} else {
+			concurrent.ActorStepStatus.yielded
+		}
+		return concurrent.dpor_step_access(st, res_id, .write)
+	}
+	if m.mode == 1 {
+		// AB-BA + independent actor 2
+		if actor == 2 {
+			m.regs[2] += step + 1
+			st := if step >= 1 {
+				concurrent.ActorStepStatus.completed
+			} else {
+				concurrent.ActorStepStatus.yielded
+			}
+			return concurrent.dpor_step_access(st, 99, .write)
+		}
+		if actor == 0 {
+			if step == 0 {
+				m.lock_a = 0
+				return concurrent.dpor_step_access(.yielded, 1, .write)
+			}
+			if step == 1 {
+				m.lock_b = 0
+				m.regs[0] = m.regs[0] * 10 + 1
+				return concurrent.dpor_step_access(.yielded, 2, .write)
+			}
+			m.lock_b = -1
+			m.lock_a = -1
+			return concurrent.dpor_step_access2(.completed, concurrent.ResourceAccess{
+				resource_id: 1
+				kind:        .write
+			}, concurrent.ResourceAccess{
+				resource_id: 2
+				kind:        .write
+			})
+		}
+		if step == 0 {
+			m.lock_b = 1
+			return concurrent.dpor_step_access(.yielded, 2, .write)
+		}
+		if step == 1 {
+			m.lock_a = 1
+			m.regs[0] = m.regs[0] * 10 + 2
+			return concurrent.dpor_step_access(.yielded, 1, .write)
+		}
+		m.lock_a = -1
+		m.lock_b = -1
+		return concurrent.dpor_step_access2(.completed, concurrent.ResourceAccess{
+			resource_id: 1
+			kind:        .write
+		}, concurrent.ResourceAccess{
+			resource_id: 2
+			kind:        .write
+		})
+	}
+	// mode 2: opaque + advance_ns > 0 conservative conflict
+	m.regs[0] = m.regs[0] * 10 + (actor + 1)
+	if actor == 0 {
+		return concurrent.dpor_step_opaque(.completed, 0, 0)
+	}
+	if actor == 1 {
+		return concurrent.dpor_step_local(.completed, 10, 0)
+	}
+	return concurrent.dpor_step_local(.completed, 0, 0)
+}
+
+fn drift_dpor_term(status concurrent.ScheduleStatus, _ int, _ &clock.ManualClock, ud voidptr) {
+	mut m := unsafe { &DriftDporModel(ud) }
+	mut h := u64(0x9e3779b97f4a7c15) ^ (u64(int(status)) << 56)
+	for i := 0; i < 8; i++ {
+		h = h * u64(0x100000001b3) ^ u64(m.regs[i])
+	}
+	h = h * u64(0x100000001b3) ^ u64(m.lock_a + 2) ^ (u64(m.lock_b + 2) << 8)
+	m.add_state(h)
+}
+
 fn run_concurrent_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	op := ctx.when_str(case_id, 'operation')!
 	mut ok := true
@@ -539,6 +756,209 @@ fn run_concurrent_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			bool_out = rep.linearizable && hist.len() == workers * ops_per
 			observed_writes = ['state']
 		}
+		'dpor_fail_closed' {
+			s := check.seed_from_u64(42, .pcg32_v1)!
+			wall := clock.parse('2026-01-01T00:00:00Z')!
+			mut cfg_ok := false
+			if _ := (concurrent.DporConfig{}).validate() {
+			} else {
+				cfg_ok = errors.code_of(err) == concurrent.err_invalid_config
+				errors.destroy_error(err)
+			}
+			valid_cfg := concurrent.DporConfig{
+				seed:            s
+				actor_count:     2
+				max_steps:       4
+				max_schedules:   16
+				reduction:       .dpor_sleep_sets
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}
+			mut dm := DriftDporModel{
+				flip_on_call: 3
+			}
+			mut eff_ok := false
+			if mut r := concurrent.explore_dpor(valid_cfg, drift_dpor_reset,
+				concurrent.dpor_always_enabled, drift_dpor_step_unset, unsafe { nil },
+				unsafe { nil }, voidptr(&dm)) {
+				r.destroy()
+			} else {
+				eff_ok = errors.code_of(err) == concurrent.err_invalid_operation
+				errors.destroy_error(err)
+			}
+			mut blk_ok := false
+			if mut r := concurrent.explore_dpor(valid_cfg, drift_dpor_reset,
+				drift_dpor_probe_bad_blocked, drift_dpor_step_nondet, unsafe { nil },
+				unsafe { nil }, voidptr(&dm)) {
+				r.destroy()
+			} else {
+				blk_ok = errors.code_of(err) == concurrent.err_invalid_operation
+				errors.destroy_error(err)
+			}
+			mut nil_ok := false
+			if _ := concurrent.replay_dpor_trace(unsafe { nil }, drift_dpor_reset,
+				concurrent.dpor_always_enabled, drift_dpor_step_nondet, unsafe { nil },
+				voidptr(&dm)) {
+			} else {
+				nil_ok = errors.code_of(err) == concurrent.err_uninitialized
+				errors.destroy_error(err)
+			}
+			bool_out = cfg_ok && eff_ok
+			bool_sec = blk_ok && nil_ok
+			if mut r := concurrent.explore_dpor(valid_cfg, drift_dpor_reset,
+				concurrent.dpor_always_enabled, drift_dpor_step_nondet, unsafe { nil },
+				unsafe { nil }, voidptr(&dm)) {
+				r.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'dpor_complete_and_replay' {
+			actors := int(ctx.when_int(case_id, 'int_input')!)
+			ops := int(ctx.when_int(case_id, 'int_arg')!)
+			s := check.seed_from_u64(77, .xoshiro256ss_v1)!
+			wall := clock.parse('2026-01-01T00:00:00Z')!
+			mut g_ex := DriftDporModel{
+				mode:          0
+				ops_per_actor: ops
+			}
+			mut g_dp := DriftDporModel{
+				mode:          0
+				ops_per_actor: ops
+			}
+			mut a_ex := DriftDporModel{
+				mode: 1
+			}
+			mut a_dp := DriftDporModel{
+				mode: 1
+			}
+			defer {
+				g_ex.destroy_states()
+				g_dp.destroy_states()
+				a_ex.destroy_states()
+				a_dp.destroy_states()
+			}
+			mut rep_g_ex := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     actors
+				max_steps:       actors * ops
+				max_schedules:   5000
+				reduction:       .exhaustive_none
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, concurrent.dpor_always_enabled, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&g_ex))!
+			defer {
+				rep_g_ex.destroy()
+			}
+			mut rep_g_dp := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     actors
+				max_steps:       actors * ops
+				max_schedules:   5000
+				reduction:       .dpor_sleep_sets
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, concurrent.dpor_always_enabled, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&g_dp))!
+			defer {
+				rep_g_dp.destroy()
+			}
+			mut rep_a_ex := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     3
+				max_steps:       10
+				max_schedules:   500
+				reduction:       .exhaustive_none
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, drift_dpor_probe, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&a_ex))!
+			defer {
+				rep_a_ex.destroy()
+			}
+			mut rep_a_dp := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     3
+				max_steps:       10
+				max_schedules:   500
+				reduction:       .dpor_sleep_sets
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, drift_dpor_probe, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&a_dp))!
+			defer {
+				rep_a_dp.destroy()
+			}
+			rr := concurrent.replay_dpor_trace(&rep_a_dp.failing_trace, drift_dpor_reset,
+				drift_dpor_probe, drift_dpor_step, unsafe { nil }, voidptr(&a_dp))!
+			status = rep_a_dp.status.str()
+			int_out = i64(rep_g_dp.schedules_run)
+			int_sec = i64(rep_a_dp.schedules_run)
+			bool_out = rep_g_ex.passed && rep_g_dp.passed && rep_g_ex.schedules_run == 1680
+				&& drift_dpor_sets_eq(g_ex.states, g_dp.states)
+			bool_sec = rep_a_ex.deadlocks_found > 0 && rep_a_dp.deadlocks_found == 1
+				&& drift_dpor_sets_eq(a_ex.states, a_dp.states) && rr.status == .deadlocked
+			observed_writes = ['state', 'out']
+		}
+		'dpor_opaque_and_budget' {
+			actors := int(ctx.when_int(case_id, 'int_input')!)
+			tight_sched := int(ctx.when_int(case_id, 'int_arg')!)
+			s := check.seed_from_u64(88, .xoshiro256ss_v1)!
+			wall := clock.parse('2026-01-01T00:00:00Z')!
+			mut m_full := DriftDporModel{
+				mode: 2
+			}
+			mut m_bud := DriftDporModel{
+				mode: 2
+			}
+			defer {
+				m_full.destroy_states()
+				m_bud.destroy_states()
+			}
+			mut rep_full := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     actors
+				max_steps:       6
+				max_schedules:   64
+				reduction:       .dpor_sleep_sets
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, concurrent.dpor_always_enabled, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&m_full))!
+			defer {
+				rep_full.destroy()
+			}
+			mut rep_bud := concurrent.explore_dpor(concurrent.DporConfig{
+				seed:            s
+				actor_count:     actors
+				max_steps:       6
+				max_schedules:   tight_sched
+				reduction:       .dpor_sleep_sets
+				stop_policy:     .explore_all
+				initial_wall:    wall
+				initial_mono_ns: 0
+			}, drift_dpor_reset, concurrent.dpor_always_enabled, drift_dpor_step, unsafe { nil },
+				drift_dpor_term, voidptr(&m_bud))!
+			defer {
+				rep_bud.destroy()
+			}
+			status = rep_bud.status.str()
+			int_out = i64(rep_full.schedules_run)
+			int_sec = i64(rep_bud.schedules_run)
+			bool_out = rep_full.passed && !rep_full.budget_exhausted && m_full.states.len == 6
+			bool_sec = !rep_bud.passed && rep_bud.budget_exhausted
+			observed_writes = ['state']
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -620,6 +1040,9 @@ fn test_check_concurrent_contract() ! {
 		'linearizability-budget-exhausted-honest',
 		'schedule-pct-replay-and-deadlock-detected',
 		'stress-run-joins-and-records-linearizable-history',
+		'dpor-config-unset-effect-and-divergence-rejected',
+		'dpor-completeness-pruning-and-deadlock-replay',
+		'dpor-conservative-opaque-clock-and-budget-honest',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'check-concurrent'
