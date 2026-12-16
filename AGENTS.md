@@ -38,10 +38,12 @@ Explicit-policy V verification and falsification library (pinned compiler in
   Make every owning type's `destroy()` idempotent (`PropertyReport.destroy`,
   `ModelReport.destroy`, `ExhaustiveSeqReport.destroy`,
   `ExhaustivePairReport.destroy`, `ExhaustiveChunkSplitReport.destroy`,
+  `DdminBytesReport.destroy`, `DdminIndicesReport.destroy`,
   `fuzz.Case`, `fuzz.Corpus`, `fuzz.FuzzReport`, `fault.FaultPlan`,
   `fault.FaultInjector`, `concurrent.History`,
   `concurrent.LinearizabilityReport`, `concurrent.Schedule`,
-  `concurrent.ScheduleReport`, `concurrent.ExplorationReport`). Destroy caught
+  `concurrent.ScheduleReport`, `concurrent.ExplorationReport`,
+  `concurrent.DporTrace.destroy`, `concurrent.DporReport.destroy`). Destroy caught
   `IError` values via `errors.destroy_error(err)`. Set
   `V_C_ERROR_BUG_REPORT_DISABLED=1` for all V checks.
 - **Assurance integrity:** never weaken checks or independent oracles, never

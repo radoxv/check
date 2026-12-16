@@ -151,8 +151,14 @@ pub fn (mut c Case) destroy()
   `target` and verifies `.crash` (and under `.exact_error_code`, that the
   replayed `error_code == c.crash_error_code()`), failing closed with
   `err_replay_non_reproducible` (`40112`) if baseline drifted or did not crash!
-  It ALWAYS returns a freshly owned, independently destroyable `Case` (even
-  when 0 shrink steps succeed) so destroying either `Case` never double-frees.
+  Phase 0 tests empty `[]`, Phase 1 applies Zeller `ddmin` (circular complement
+  resume + subset-on-stall for non-monotonic crashes, skipping redundant Phase 2
+  single-byte scans once Phase 1 certifies 1-minimal deletion), and Phase 3
+  reduces remaining bytes toward `0` (note: Phase 3 value reduction may expose
+  additional deletions that are not re-run in Phase 1; targets must depend
+  solely on input byte contents, not slice pointer/capacity/flags). It ALWAYS
+  returns a freshly owned, independently destroyable `Case` (even when 0 shrink
+  steps succeed) so destroying either `Case` never double-frees.
 
 ### 3. `Corpus` (Target-Bound Single-Owner Bounded Store, Idempotent `destroy()`)
 

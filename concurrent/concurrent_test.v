@@ -1416,3 +1416,808 @@ fn test_run_stress_checked_mul_overflow_rejects_before_workers() {
 	}
 	assert stdatomic.load_i64(&ran) == 0
 }
+
+// --- AC-74 DPOR unit tests & TSan concurrent safety ---
+
+struct DporUnitModel {
+mut:
+	calls        int
+	flip_on_call int
+	x            int
+	lock_a       int
+	lock_b       int
+}
+
+fn dpor_unit_reset(_ check.Seed, ud voidptr) ! {
+	mut m := unsafe { &DporUnitModel(ud) }
+	m.x = 0
+	m.lock_a = -1
+	m.lock_b = -1
+}
+
+fn dpor_probe_unset(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporProbeResult {
+	return DporProbeResult{}
+}
+
+fn dpor_probe_bad_blocked_local(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporProbeResult {
+	return DporProbeResult{
+		availability: .blocked
+		block_effect: .local_pure
+	}
+}
+
+fn dpor_step_unset_effect(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporStepResult {
+	return DporStepResult{
+		status: .completed
+	}
+}
+
+fn dpor_step_nondet(actor_id int, _ int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &DporUnitModel(ud) }
+	m.calls++
+	if m.calls == m.flip_on_call {
+		return dpor_step_access(.completed, 999, .write)
+	}
+	m.x = actor_id + 1
+	return dpor_step_access(.completed, 1, .write)
+}
+
+fn dpor_abba_probe(actor_id int, actor_step int, _ &clock.ManualClock, ud voidptr) DporProbeResult {
+	m := unsafe { &DporUnitModel(ud) }
+	if actor_id == 0 {
+		if actor_step == 0 {
+			return if m.lock_a == -1 { dpor_enabled() } else { dpor_blocked_access(1, .write) }
+		}
+		if actor_step == 1 {
+			return if m.lock_b == -1 { dpor_enabled() } else { dpor_blocked_access(2, .write) }
+		}
+		return dpor_enabled()
+	}
+	if actor_step == 0 {
+		return if m.lock_b == -1 { dpor_enabled() } else { dpor_blocked_access(2, .write) }
+	}
+	if actor_step == 1 {
+		return if m.lock_a == -1 { dpor_enabled() } else { dpor_blocked_access(1, .write) }
+	}
+	return dpor_enabled()
+}
+
+fn dpor_abba_step(actor_id int, actor_step int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &DporUnitModel(ud) }
+	if actor_id == 0 {
+		if actor_step == 0 {
+			m.lock_a = 0
+			return dpor_step_access(.yielded, 1, .write)
+		}
+		if actor_step == 1 {
+			m.lock_b = 0
+			m.x = m.x * 10 + 1
+			return dpor_step_access(.yielded, 2, .write)
+		}
+		m.lock_b = -1
+		m.lock_a = -1
+		return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .write },
+			ResourceAccess{ resource_id: 2, kind: .write })
+	}
+	if actor_step == 0 {
+		m.lock_b = 1
+		return dpor_step_access(.yielded, 2, .write)
+	}
+	if actor_step == 1 {
+		m.lock_a = 1
+		m.x = m.x * 10 + 2
+		return dpor_step_access(.yielded, 1, .write)
+	}
+	m.lock_a = -1
+	m.lock_b = -1
+	return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .write },
+		ResourceAccess{ resource_id: 2, kind: .write })
+}
+
+fn dpor_step_yield_forever(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporStepResult {
+	return dpor_step_local(.yielded, 0, 0)
+}
+
+fn test_dpor_config_validation_and_fail_closed() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(42, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	bad_cfgs := [
+		DporConfig{
+			seed:          check.Seed{}
+			actor_count:   2
+			max_steps:     8
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   0
+			max_steps:     8
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   max_dpor_actors + 1
+			max_steps:     8
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   2
+			max_steps:     0
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   2
+			max_steps:     max_dpor_steps + 1
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   2
+			max_steps:     8
+			max_schedules: 0
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   2
+			max_steps:     8
+			max_schedules: 16
+			reduction:     .unset
+			stop_policy:   .explore_all
+			initial_wall:  wall
+		},
+		DporConfig{
+			seed:          seed
+			actor_count:   2
+			max_steps:     8
+			max_schedules: 16
+			reduction:     .dpor_sleep_sets
+			stop_policy:   .unset
+			initial_wall:  wall
+		},
+	]!
+	for bcfg in bad_cfgs {
+		if _ := bcfg.validate() {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	ok_cfg := DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       8
+		max_schedules:   64
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .stop_on_first_violation
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}
+	mut model := DporUnitModel{}
+	// Nil callback fails closed with err_invalid_spec.
+	if mut r := explore_dpor(ok_cfg, unsafe { nil }, dpor_always_enabled, dpor_abba_step,
+		unsafe { nil }, unsafe { nil }, voidptr(&model)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_spec
+		errors.destroy_error(err)
+	}
+	// Unset probe / blocked local_pure / unset StepEffect fail closed with err_invalid_operation.
+	if mut r := explore_dpor(ok_cfg, dpor_unit_reset, dpor_probe_unset, dpor_abba_step,
+		unsafe { nil }, unsafe { nil }, voidptr(&model)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+	if mut r := explore_dpor(ok_cfg, dpor_unit_reset, dpor_probe_bad_blocked_local, dpor_abba_step,
+		unsafe { nil }, unsafe { nil }, voidptr(&model)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+	if mut r := explore_dpor(ok_cfg, dpor_unit_reset, dpor_always_enabled, dpor_step_unset_effect,
+		unsafe { nil }, unsafe { nil }, voidptr(&model)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_operation
+		errors.destroy_error(err)
+	}
+
+	// Non-deterministic step_fn triggers err_replay_divergence during prefix replay.
+	mut nd := DporUnitModel{
+		flip_on_call: 3
+	}
+	if mut r := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, dpor_unit_reset, dpor_always_enabled, dpor_step_nondet, unsafe { nil }, unsafe { nil },
+		voidptr(&nd)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// Honest inconclusive_budget on max_steps truncation.
+	mut trunc := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       3
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, dpor_unit_reset, dpor_always_enabled, dpor_step_yield_forever, unsafe { nil },
+		unsafe { nil }, voidptr(&model)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert trunc.status == .inconclusive_budget && !trunc.passed && trunc.budget_exhausted
+	assert trunc.step_budget_exhausted > 0
+	trunc.destroy()
+	trunc.destroy()
+
+	// AB-BA deadlock captured and deterministically replayed via replay_dpor_trace;
+	// tampering trace fails closed with err_replay_divergence.
+	mut abba_rep := explore_dpor(ok_cfg, dpor_unit_reset, dpor_abba_probe, dpor_abba_step,
+		unsafe { nil }, unsafe { nil }, voidptr(&model)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		abba_rep.destroy()
+	}
+	assert abba_rep.status == .found_violation && !abba_rep.passed
+	assert abba_rep.deadlocks_found == 1 && abba_rep.has_failing_trace
+	assert abba_rep.failing_trace.terminal_status == .deadlocked
+	rr := replay_dpor_trace(&abba_rep.failing_trace, dpor_unit_reset, dpor_abba_probe,
+		dpor_abba_step, unsafe { nil }, voidptr(&model)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rr.status == .deadlocked && !rr.passed && rr.steps_run == abba_rep.failing_trace.choices.len
+
+	// Nil trace fails closed with err_uninitialized.
+	if _ := replay_dpor_trace(unsafe { nil }, dpor_unit_reset, dpor_abba_probe, dpor_abba_step,
+		unsafe { nil }, voidptr(&model)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	// Truncated non-terminal trace fails closed with err_replay_divergence.
+	mut bad_trace := DporTrace{
+		seed:            abba_rep.failing_trace.seed
+		actor_count:     2
+		max_steps:       8
+		initial_wall:    wall
+		initial_mono_ns: 100
+		terminal_status: .deadlocked
+		failed_actor:    -1
+		failure_code:    0
+		final_mono_ns:   100
+		choices:         []ScheduleChoice{}
+	}
+	if _ := replay_dpor_trace(&bad_trace, dpor_unit_reset, dpor_abba_probe, dpor_abba_step,
+		unsafe { nil }, voidptr(&model)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+}
+
+struct TsanAc72Ac74Shared {
+	wall clock.Timestamp
+mut:
+	failures i64
+}
+
+fn tsan_ddmin_cb(cand []u8, _ voidptr) check.Verdict {
+	mut stage := 0
+	for b in cand {
+		if stage == 0 && b == u8(`A`) {
+			stage = 1
+		} else if stage == 1 && b == u8(`B`) {
+			return check.verdict_fail(721)
+		}
+	}
+	return check.verdict_pass()
+}
+
+fn tsan_ac72_ac74_worker(ud voidptr) {
+	mut sh := unsafe { &TsanAc72Ac74Shared(ud) }
+	seed := check.seed_from_u64(99, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		stdatomic.add_i64(&sh.failures, 1)
+		return
+	}
+	mut inp := []u8{len: 64, init: u8(`.`)}
+	inp[10] = u8(`A`)
+	inp[52] = u8(`B`)
+	defer {
+		unsafe { inp.free() }
+	}
+	mut dr := check.ddmin_bytes(inp, check.DdminConfig{
+		max_evals:         256
+		max_steps:         128
+		match_policy:      .same_failure_code
+		dedup_policy:      .exact_bounded
+		max_cache_entries: 64
+		max_cache_bytes:   8192
+	}, tsan_ddmin_cb, unsafe { nil }) or {
+		errors.destroy_error(err)
+		stdatomic.add_i64(&sh.failures, 1)
+		return
+	}
+	d_ok := dr.status == .minimized_one_minimal && dr.minimized_len == 2 && dr.witness[0] == u8(`A`)
+		&& dr.witness[1] == u8(`B`)
+	dr.destroy()
+	if !d_ok {
+		stdatomic.add_i64(&sh.failures, 1)
+		return
+	}
+
+	mut model := DporUnitModel{}
+	mut rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       8
+		max_schedules:   32
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    sh.wall
+		initial_mono_ns: 0
+	}, dpor_unit_reset, dpor_abba_probe, dpor_abba_step, unsafe { nil }, unsafe { nil },
+		voidptr(&model)) or {
+		errors.destroy_error(err)
+		stdatomic.add_i64(&sh.failures, 1)
+		return
+	}
+	ok_dpor := rep.status == .found_violation && rep.deadlocks_found == 1 && rep.schedules_run == 3
+	if ok_dpor && rep.has_failing_trace {
+		if rr := replay_dpor_trace(&rep.failing_trace, dpor_unit_reset, dpor_abba_probe,
+			dpor_abba_step, unsafe { nil }, voidptr(&model)) {
+			if rr.status != .deadlocked {
+				stdatomic.add_i64(&sh.failures, 1)
+			}
+		} else {
+			errors.destroy_error(err)
+			stdatomic.add_i64(&sh.failures, 1)
+		}
+	} else {
+		stdatomic.add_i64(&sh.failures, 1)
+	}
+	rep.destroy()
+}
+
+fn test_dpor_and_ddmin_concurrent_tsan_safe() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut sh := &TsanAc72Ac74Shared{
+		wall: wall
+	}
+	defer {
+		unsafe { free(sh) }
+	}
+	mut threads := []thread{cap: 4}
+	defer {
+		unsafe { threads.free() }
+	}
+	for _ in 0 .. 4 {
+		threads << spawn tsan_ac72_ac74_worker(voidptr(sh))
+	}
+	for t in threads {
+		t.wait()
+	}
+	assert stdatomic.load_i64(&sh.failures) == 0
+}
+
+struct DporEdgeModel {
+mut:
+	resets    int
+	inv_calls int
+	x         int
+	inv_fail  bool
+	drift_en  bool
+	drift_inv bool
+}
+
+fn dpor_edge_reset(_ check.Seed, ud voidptr) ! {
+	mut m := unsafe { &DporEdgeModel(ud) }
+	m.resets++
+	m.x = 0
+}
+
+fn dpor_yield_then_block_probe(_ int, actor_step int, _ &clock.ManualClock, _ voidptr) DporProbeResult {
+	if actor_step == 0 {
+		return dpor_enabled()
+	}
+	return dpor_blocked_opaque()
+}
+
+fn dpor_yield_then_block_step(_ int, _ int, _ &clock.ManualClock, _ voidptr) DporStepResult {
+	return dpor_step_local(.yielded, 5, 0)
+}
+
+fn dpor_fail_and_inv_step(actor_id int, _ int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &DporEdgeModel(ud) }
+	if actor_id == 0 {
+		if m.inv_fail {
+			m.x = 42
+			return dpor_step_access(.completed, 1, .write)
+		}
+		return DporStepResult{
+			status:     .failed
+			advance_ns: 7
+			error_code: 909
+			effect:     .local_pure
+		}
+	}
+	m.x = 1
+	return dpor_step_access(.completed, 1, .write)
+}
+
+fn dpor_fail_and_inv_check(_ int, _ &clock.ManualClock, ud voidptr) bool {
+	m := unsafe { &DporEdgeModel(ud) }
+	return m.x != 42
+}
+
+fn dpor_opaque_vs_local_step(actor_id int, _ int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &DporEdgeModel(ud) }
+	m.x = m.x * 10 + (actor_id + 1)
+	if actor_id == 0 {
+		return dpor_step_access(.completed, 7, .opaque)
+	}
+	return dpor_step_local(.completed, 0, 0)
+}
+
+fn dpor_drift_probe(actor_id int, _ int, _ &clock.ManualClock, ud voidptr) DporProbeResult {
+	m := unsafe { &DporEdgeModel(ud) }
+	if m.drift_en && m.resets >= 2 && actor_id == 1 {
+		return dpor_blocked_opaque()
+	}
+	return dpor_enabled()
+}
+
+fn dpor_drift_step(actor_id int, step int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &DporEdgeModel(ud) }
+	m.x = m.x * 10 + (actor_id + 1)
+	st := if step >= 1 { ActorStepStatus.completed } else { ActorStepStatus.yielded }
+	return dpor_step_access(st, 1, .write)
+}
+
+fn dpor_drift_inv(_ int, _ &clock.ManualClock, ud voidptr) bool {
+	mut m := unsafe { &DporEdgeModel(ud) }
+	m.inv_calls++
+	if m.drift_inv && m.resets >= 2 {
+		return false
+	}
+	return true
+}
+
+fn test_dpor_deadlock_at_max_steps_replay_and_tampering_and_failure_paths() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(303, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut em := DporEdgeModel{}
+
+	// 1. Deadlock at exact choices.len == max_steps must replay cleanly and reject forged step_budget_exhausted.
+	mut dl_rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     1
+		max_steps:       1
+		max_schedules:   8
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .stop_on_first_violation
+		initial_wall:    wall
+		initial_mono_ns: 100
+	}, dpor_edge_reset, dpor_yield_then_block_probe, dpor_yield_then_block_step, unsafe { nil },
+		unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		dl_rep.destroy()
+	}
+	assert dl_rep.status == .found_violation && dl_rep.deadlocks_found == 1
+	assert dl_rep.failing_trace.choices.len == 1
+	assert dl_rep.failing_trace.terminal_status == .deadlocked
+	dl_rr := replay_dpor_trace(&dl_rep.failing_trace, dpor_edge_reset,
+		dpor_yield_then_block_probe, dpor_yield_then_block_step, unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert dl_rr.status == .deadlocked && dl_rr.steps_run == 1 && dl_rr.final_mono_ns == 105
+
+	mut forged := DporTrace{
+		seed:            dl_rep.failing_trace.seed
+		actor_count:     1
+		max_steps:       1
+		initial_wall:    wall
+		initial_mono_ns: 100
+		terminal_status: .step_budget_exhausted
+		failed_actor:    -1
+		failure_code:    0
+		final_mono_ns:   105
+		choices:         dl_rep.failing_trace.choices.clone()
+	}
+	defer {
+		forged.destroy()
+	}
+	if _ := replay_dpor_trace(&forged, dpor_edge_reset, dpor_yield_then_block_probe,
+		dpor_yield_then_block_step, unsafe { nil }, voidptr(&em)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// 2. Actor .failed path + replay + tampered failure_code/outcome/virtual_ns rejection.
+	em.inv_fail = false
+	mut fail_rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .stop_on_first_violation
+		initial_wall:    wall
+		initial_mono_ns: 10
+	}, dpor_edge_reset, dpor_always_enabled, dpor_fail_and_inv_step, unsafe { nil },
+		unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		fail_rep.destroy()
+	}
+	assert fail_rep.status == .found_violation && fail_rep.violations_found == 1
+	assert fail_rep.failing_trace.terminal_status == .actor_failed
+	assert fail_rep.failing_trace.failed_actor == 0 && fail_rep.failing_trace.failure_code == 909
+	fr := replay_dpor_trace(&fail_rep.failing_trace, dpor_edge_reset, dpor_always_enabled,
+		dpor_fail_and_inv_step, unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert fr.status == .actor_failed && fr.failure_code == 909 && fr.final_mono_ns == 17
+
+	// Tamper failure_code
+	mut bad_code := DporTrace{
+		seed:            fail_rep.failing_trace.seed
+		actor_count:     2
+		max_steps:       4
+		initial_wall:    wall
+		initial_mono_ns: 10
+		terminal_status: .actor_failed
+		failed_actor:    0
+		failure_code:    910
+		final_mono_ns:   17
+		choices:         fail_rep.failing_trace.choices.clone()
+	}
+	defer {
+		bad_code.destroy()
+	}
+	if _ := replay_dpor_trace(&bad_code, dpor_edge_reset, dpor_always_enabled,
+		dpor_fail_and_inv_step, unsafe { nil }, voidptr(&em)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+	// Tamper virtual_ns on choice 0
+	mut bad_vns := DporTrace{
+		seed:            fail_rep.failing_trace.seed
+		actor_count:     2
+		max_steps:       4
+		initial_wall:    wall
+		initial_mono_ns: 10
+		terminal_status: .actor_failed
+		failed_actor:    0
+		failure_code:    909
+		final_mono_ns:   17
+		choices:         fail_rep.failing_trace.choices.clone()
+	}
+	defer {
+		bad_vns.destroy()
+	}
+	bad_vns.choices[0] = ScheduleChoice{
+		step:       0
+		actor_id:   0
+		outcome:    .failed
+		advance_ns: 7
+		virtual_ns: 999
+	}
+	if _ := replay_dpor_trace(&bad_vns, dpor_edge_reset, dpor_always_enabled,
+		dpor_fail_and_inv_step, unsafe { nil }, voidptr(&em)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+	// Tamper outcome on choice 0
+	mut bad_out := DporTrace{
+		seed:            fail_rep.failing_trace.seed
+		actor_count:     2
+		max_steps:       4
+		initial_wall:    wall
+		initial_mono_ns: 10
+		terminal_status: .actor_failed
+		failed_actor:    0
+		failure_code:    909
+		final_mono_ns:   17
+		choices:         fail_rep.failing_trace.choices.clone()
+	}
+	defer {
+		bad_out.destroy()
+	}
+	bad_out.choices[0] = ScheduleChoice{
+		step:       0
+		actor_id:   0
+		outcome:    .completed
+		advance_ns: 7
+		virtual_ns: 17
+	}
+	if _ := replay_dpor_trace(&bad_out, dpor_edge_reset, dpor_always_enabled,
+		dpor_fail_and_inv_step, unsafe { nil }, voidptr(&em)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// 3. Invariant violation path under .stop_on_first_violation + replay.
+	em.inv_fail = true
+	mut inv_rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .stop_on_first_violation
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_always_enabled, dpor_fail_and_inv_step, dpor_fail_and_inv_check,
+		unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		inv_rep.destroy()
+	}
+	assert inv_rep.status == .found_violation
+	assert inv_rep.failing_trace.terminal_status == .invariant_violated
+	ir := replay_dpor_trace(&inv_rep.failing_trace, dpor_edge_reset, dpor_always_enabled,
+		dpor_fail_and_inv_step, dpor_fail_and_inv_check, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert ir.status == .invariant_violated && !ir.passed
+
+	// 4. AccessKind.opaque inside resource_list MUST conflict with .local_pure (explores both orders).
+	mut op_rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_always_enabled, dpor_opaque_vs_local_step, unsafe { nil },
+		unsafe { nil }, voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		op_rep.destroy()
+	}
+	assert op_rep.passed && op_rep.schedules_run == 2
+
+	// 5. Reset-dependent probe divergence on initialized frame triggers err_replay_divergence.
+	mut dm1 := DporEdgeModel{
+		drift_en: true
+	}
+	if mut r := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_drift_probe, dpor_drift_step, unsafe { nil }, unsafe { nil },
+		voidptr(&dm1)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// 6. Prefix invariant divergence during replay triggers err_replay_divergence.
+	mut dm2 := DporEdgeModel{
+		drift_inv: true
+	}
+	if mut r := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     2
+		max_steps:       4
+		max_schedules:   16
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_always_enabled, dpor_drift_step, dpor_drift_inv, unsafe { nil },
+		voidptr(&dm2)) {
+		r.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_replay_divergence
+		errors.destroy_error(err)
+	}
+}

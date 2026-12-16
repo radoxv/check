@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "check-concurrent"
-intent = "Verify zero-value History fail-closed checks, interval/capacity validation, exact bounded Wing-Gong-Lowe linearizability checking (concrete witness IDs under forced hash collisions, stale-read counterexamples, boundary ordering, pending operations, honest budget exhaustion), deterministic ManualClock/PCT schedule replay and deadlock detection, and abort-safe TaskGroup multi-threaded stress recording in module check.concurrent."
+intent = "Verify zero-value History fail-closed checks, interval/capacity validation, exact bounded Wing-Gong-Lowe linearizability checking (concrete witness IDs under forced hash collisions, stale-read counterexamples, boundary ordering, pending operations, honest budget exhaustion), deterministic ManualClock/PCT schedule replay and deadlock detection, Source-DPOR + Sleep Sets stateful interleaving exploration with exhaustive completeness, conservative opaque/clock conflict classification, deterministic trace replay, and honest budget exhaustion, and abort-safe TaskGroup multi-threaded stress recording in module check.concurrent."
 
 [use]
 profile = "check-api@1"
@@ -117,6 +117,44 @@ then.error_code = ""
 then.status = "linearizable"
 then.int_output = 32
 then.bool_output = true
+
+[cases.dpor-config-unset-effect-and-divergence-rejected]
+at = ["unit"]
+writes = []
+when.operation = "dpor_fail_closed"
+then.ok = false
+then.error_code = "40310"
+then.category = "conflict"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.dpor-completeness-pruning-and-deadlock-replay]
+at = ["unit"]
+writes = ["state", "out"]
+when.operation = "dpor_complete_and_replay"
+when.int_input = 3
+when.int_arg = 3
+then.ok = true
+then.error_code = ""
+then.status = "found_violation"
+then.int_output = 6
+then.int_secondary = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.dpor-conservative-opaque-clock-and-budget-honest]
+at = ["unit"]
+writes = ["state"]
+when.operation = "dpor_opaque_and_budget"
+when.int_input = 3
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.status = "inconclusive_budget"
+then.int_output = 6
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:c2095f9f73b2"

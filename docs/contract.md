@@ -10,10 +10,10 @@ approved DRIFT contracts define verified behaviour.
 
 | Contract ID | Surface | `bind.code` scope | Cases |
 | --- | --- | --- | --- |
-| `check-core` | `check` | `*.v` (root module sources, unit tests, and law tests) | 14 |
+| `check-core` | `check` | `*.v` (root module sources, unit tests, and law tests) | 17 |
 | `check-fuzz` | `check.fuzz` | `fuzz/**` | 10 |
 | `check-fault` | `check.fault` | `fault/**` | 10 |
-| `check-concurrent` | `check.concurrent` | `concurrent/**` | 10 |
+| `check-concurrent` | `check.concurrent` | `concurrent/**` | 13 |
 | `check-numerics` | `check.numerics` | `numerics/**` | 10 |
 
 All `bind.code` scopes are strictly disjoint and cover every production source,

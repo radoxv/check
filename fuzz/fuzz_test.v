@@ -1027,3 +1027,112 @@ fn test_fuzz_run_uses_corpus_cap_not_huge_target_cap_and_crash_seed_reproduces()
 	report.destroy()
 	corpus.destroy()
 }
+
+fn target_scattered_3(input []u8, _ voidptr) TargetOutcome {
+	mut stage := 0
+	for b in input {
+		if stage == 0 && b == u8(`X`) {
+			stage = 1
+		} else if stage == 1 && b == u8(`Y`) {
+			stage = 2
+		} else if stage == 2 && b == u8(`Z`) {
+			return TargetOutcome{
+				status:        .crash
+				coverage_hash: 0x3333
+				error_code:    303
+			}
+		}
+	}
+	return TargetOutcome{
+		status:        .ok
+		coverage_hash: 1
+	}
+}
+
+fn target_non_monotonic_fuzz(input []u8, _ voidptr) TargetOutcome {
+	mut has_a := false
+	mut c_count := 0
+	for b in input {
+		if b == u8(`A`) {
+			has_a = true
+		} else if b == u8(`C`) {
+			c_count++
+		}
+	}
+	if has_a && (c_count % 2 == 0) {
+		return TargetOutcome{
+			status:        .crash
+			coverage_hash: 0x4444
+			error_code:    404
+		}
+	}
+	return TargetOutcome{
+		status:        .ok
+		coverage_hash: 1
+	}
+}
+
+fn test_case_minimize_scattered_multi_token_and_non_monotonic() {
+	s := make_seed()
+	t3 := new_target(TargetConfig{
+		target_id:       33
+		target_version:  1
+		max_input_bytes: 256
+		func:            target_scattered_3
+	}) or { panic('new_target t3') }
+
+	mut buf := []u8{len: 256, init: u8(`.`)}
+	buf[20] = u8(`X`)
+	buf[128] = u8(`Y`)
+	buf[230] = u8(`Z`)
+	defer {
+		unsafe { buf.free() }
+	}
+	mut c3 := new_case(buf, 256, s, 33, 1, 0x3333, 303) or { panic('new_case c3') }
+	defer {
+		c3.destroy()
+	}
+	mut min3, stats3 := c3.minimize(t3, MinimizeConfig{
+		max_steps:    200
+		max_attempts: 200
+		crash_match:  .exact_error_code
+	}) or { panic('minimize c3') }
+	defer {
+		min3.destroy()
+	}
+	assert !stats3.budget_exhausted
+	assert stats3.minimized_len == 3
+	assert stats3.attempts_run < 120
+	b3 := min3.bytes()
+	assert b3[0] == u8(`X`) && b3[1] == u8(`Y`) && b3[2] == u8(`Z`)
+
+	// Non-monotonic [C, ., ., A, ., ., C] shrinks to "A" via subset-on-stall.
+	tnm := new_target(TargetConfig{
+		target_id:       34
+		target_version:  1
+		max_input_bytes: 32
+		func:            target_non_monotonic_fuzz
+	}) or { panic('new_target tnm') }
+	mut nm := []u8{len: 7, init: u8(`.`)}
+	nm[0] = u8(`C`)
+	nm[3] = u8(`A`)
+	nm[6] = u8(`C`)
+	defer {
+		unsafe { nm.free() }
+	}
+	mut cnm := new_case(nm, 32, s, 34, 1, 0x4444, 404) or { panic('new_case cnm') }
+	defer {
+		cnm.destroy()
+	}
+	mut min_nm, stats_nm := cnm.minimize(tnm, MinimizeConfig{
+		max_steps:    64
+		max_attempts: 128
+		crash_match:  .exact_error_code
+	}) or { panic('minimize cnm') }
+	defer {
+		min_nm.destroy()
+	}
+	assert !stats_nm.budget_exhausted
+	assert stats_nm.minimized_len == 1
+	assert min_nm.bytes()[0] == u8(`A`)
+}

@@ -55,6 +55,14 @@ Oracles never share internal production predicates with the code under test.
   boundary suites (`63/64/65` and `127/128/129`) demonstrate that short
   exhaustive runs (`len <= 6`) must be paired with boundary probes to catch
   64-bit word defects.
+- **Zeller `ddmin` exact 1-minimality & determinism law:** Across `N = 64, 256,
+  1024` scattered multi-token inputs (bytes and ascending indices) and
+  non-monotonic interference predicates (`[C, ..., A, ..., C] -> [A]`), both
+  `DdminDedupPolicy.disabled` and `.exact_bounded` produce deterministic,
+  failure-reproducing witnesses where independently removing every single
+  element makes the predicate stop matching under `ShrinkMatchPolicy` whenever
+  `status == .minimized_one_minimal`, and report honest `.budget_exhausted`
+  when bounded by `max_evals` or `max_steps`.
 
 ## 2. `check.fuzz` (`fuzz/fuzz_laws_test.v`)
 
@@ -124,6 +132,21 @@ Oracles never share internal production predicates with the code under test.
   `pct_bug_depth` deterministically discovers a planted depth-2 interleaving
   bug within bounded schedules; all-blocked actors deterministically report
   `.deadlocked`.
+- **Source-DPOR + Sleep Sets completeness oracle law:** Against BOTH an
+  independent recursive exhaustive enumerator (sharing no driver or replay code
+  with `explore_dpor`) and `.exhaustive_none` without budget truncation across
+  15 distinct 2–4 actor models (independent grids, partial-conflict grids,
+  lost-update/ABA, AB-BA deadlock with explicit and opaque blocked probes,
+  AB-BA + independent actor, Abdulla et al. 3-actor R/W chain, indirect enabling
+  chain, dynamic disabling in both actor orders, data-dependent dynamic resource
+  selection, bounded producer-consumer, 3 readers + 1 writer, conservative
+  `.opaque_global` + `advance_ns > 0`, 3-actor dynamic conditional failure
+  testing sleep-snapshot race detection, and early local failure + independent
+  actor), `explore_dpor(.dpor_sleep_sets)` matches the **exact set of final
+  states and deadlock/violation verdicts** while pruning redundant Mazurkiewicz-
+  equivalent traces (including `3 × 4` grids: `1` and `6` schedules out of
+  analytic `34,650`), and every captured `failing_trace` replays deterministically
+  via `replay_dpor_trace` (0 data races under `make tsan`).
 - **Real multi-threaded stress + abort-safe gate law (TSan):** Running
   `run_stress` with `tasks.TaskGroup` against a mutex-guarded linearizable
   register produces a history verified `.linearizable` (0 races under TSan);

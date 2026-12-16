@@ -15,11 +15,14 @@ anti-vacuous transition tracking, and command-sequence minimization.
 ## Constants & Error Codes (`40000..40099`)
 
 ```v
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 pub const seed_text_max_len = 49 // e.g. xoshiro256ss_v1:<16-hex>:<16-hex>
 pub const max_exhaustive_alphabet_len = 4096
 pub const max_exhaustive_seq_len = 65536
 pub const max_exhaustive_cuts = 4096
+pub const max_ddmin_input_len = 16777216
+pub const max_ddmin_cache_entries = 1048576
+pub const max_ddmin_cache_bytes = 268435456
 
 pub const err_invalid_config = 40001       // .invalid_input
 pub const err_uninitialized = 40002        // .invalid_input
@@ -512,11 +515,111 @@ pub fn decode_exhaustive_chunk_split_into(cfg ExhaustiveChunkSplitConfig, input_
   boundaries (`63/64/65`, `127/128/129`). Always pair short exhaustive runs with
   targeted boundary-length suites and chunk-split tests spanning those offsets.
 
+### 7. Bounded Zeller Delta Debugging (`ddmin.v`)
+
+Deterministic stateful delta debugging (`ddmin`) over raw byte slices or
+ascending index subsets with explicit evaluation/step budgets, exact
+1-minimality certification, and optional exact content-verified deduplication:
+
+```v
+pub enum DdminDedupPolicy {
+	unset
+	disabled
+	exact_bounded
+}
+
+pub enum DdminStatus {
+	unset
+	minimized_one_minimal
+	budget_exhausted
+}
+
+pub struct DdminConfig {
+pub:
+	max_evals         int
+	max_steps         int
+	match_policy      ShrinkMatchPolicy
+	dedup_policy      DdminDedupPolicy
+	max_cache_entries int
+	max_cache_bytes   int
+}
+
+pub fn (c DdminConfig) validate() !
+
+pub type DdminBytesFn = fn (cand []u8, user_data voidptr) Verdict
+pub type DdminIndicesFn = fn (indices []int, user_data voidptr) Verdict
+
+pub struct DdminBytesReport {
+pub:
+	status           DdminStatus
+	is_one_minimal   bool
+	budget_exhausted bool
+	original_len     int
+	minimized_len    int
+	evals_run        int
+	cache_hits       int
+	steps_succeeded  int
+	failure_code     int
+pub mut:
+	witness []u8
+}
+
+pub fn (mut r DdminBytesReport) destroy()
+
+pub struct DdminIndicesReport {
+pub:
+	status           DdminStatus
+	is_one_minimal   bool
+	budget_exhausted bool
+	original_len     int
+	minimized_len    int
+	evals_run        int
+	cache_hits       int
+	steps_succeeded  int
+	failure_code     int
+pub mut:
+	witness []int
+}
+
+pub fn (mut r DdminIndicesReport) destroy()
+
+pub fn ddmin_bytes(input []u8, cfg DdminConfig, pred_fn DdminBytesFn, user_data voidptr) !DdminBytesReport
+pub fn ddmin_indices(item_count int, cfg DdminConfig, pred_fn DdminIndicesFn, user_data voidptr) !DdminIndicesReport
+```
+
+- **Fail-closed validation & budget accounting:** Rejects `.unset` policies,
+  non-positive `max_evals`/`max_steps`, non-zero cache limits when `.disabled`,
+  non-positive or out-of-range cache limits when `.exact_bounded`, nil
+  `pred_fn`, negative `item_count`, inputs exceeding `max_ddmin_input_len`,
+  non-failing baselines (`err_invalid_input`), and `.unset` verdicts anywhere
+  during shrinking (`err_invalid_verdict`). The baseline evaluation counts
+  toward `cfg.max_evals` so total callback invocations never exceed `max_evals`.
+- **Exact 1-minimality & exact content cache:** Uses complement-first Zeller
+  partitioning with circular resume (`u64` overflow-safe split offsets) plus
+  subset-on-stall (`n >= 3`) for non-monotonic interference predicates. Under
+  `DdminDedupPolicy.exact_bounded`, the open-addressing hash table is eagerly
+  pre-allocated to the next power of two `>= 2 * max_cache_entries` (choose
+  `max_cache_entries` proportional to `max_evals`), and cache hits verify exact
+  byte/index equality on hash match (never hash-only, zero collision
+  unsoundness). Callbacks MUST be pure, deterministic, and extensional (verdict
+  depends solely on element contents and immutable `user_data`, never on slice
+  pointer, capacity, or ownership flags). When `status == .minimized_one_minimal`
+  (`is_one_minimal == true`), `witness` reproduces the failure under
+  `cfg.match_policy` AND every single-element deletion of `witness` was verified
+  not to reproduce it. When `max_evals` or `max_steps` is hit first, reports
+  `.budget_exhausted` (`is_one_minimal == false`) with the smallest failing
+  witness found so far.
+
 ## Epistemic Limits
 
-Property testing, model-based testing, and bounded exhaustive small-alphabet
-verification falsify bugs within explicit sample, shrink, alphabet, length, and
-cut budgets; passing all enumerated cases over a small alphabet or bounded
-length does not prove universal correctness over arbitrary alphabets or larger
+Property testing, model-based testing, delta debugging, and bounded exhaustive
+small-alphabet verification falsify and minimize bugs within explicit sample,
+shrink, evaluation, alphabet, length, and cut budgets; passing all enumerated
+cases over a small alphabet or bounded length does not prove universal
+correctness over arbitrary alphabets or larger inputs, and 1-minimality is
+certified only when `status == .minimized_one_minimal` for a pure deterministic
+predicate (1-minimality guarantees no single-element deletion reproduces the
+failure, not global shortest-subset optimality for arbitrary non-monotonic
+predicates).
 inputs (such as word boundaries `63/64/65` and `127/128/129`) or replace DRIFT
 contracts or formal verification.

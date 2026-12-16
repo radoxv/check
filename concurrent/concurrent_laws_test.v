@@ -579,3 +579,695 @@ fn test_law_stress_tsan_good_and_broken_register() {
 	assert bad_rep.status == .non_linearizable
 	assert !bad_rep.linearizable
 }
+
+// --- AC-74 Differential Completeness Oracle Laws (DPOR vs Exhaustive without budget truncation) ---
+
+struct LawDporStateSet {
+mut:
+	hashes []u64
+}
+
+fn (mut s LawDporStateSet) add(h u64) {
+	for x in s.hashes {
+		if x == h {
+			return
+		}
+	}
+	mut next := []u64{len: s.hashes.len + 1}
+	for i := 0; i < s.hashes.len; i++ {
+		next[i] = s.hashes[i]
+	}
+	next[s.hashes.len] = h
+	if s.hashes.cap > 0 {
+		unsafe { s.hashes.free() }
+	}
+	s.hashes = next
+}
+
+fn (mut s LawDporStateSet) destroy() {
+	if s.hashes.cap > 0 {
+		unsafe { s.hashes.free() }
+	}
+	s.hashes = []u64{}
+}
+
+fn law_dpor_sets_equal(a []u64, b []u64) bool {
+	if a.len != b.len {
+		return false
+	}
+	for x in a {
+		mut found := false
+		for y in b {
+			if x == y {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Unified model harness for 15 distinct differential scenarios (0..14).
+struct LawDporScenario {
+	kind          int
+	ops_per_actor int
+mut:
+	regs   [8]int
+	lock_a int
+	lock_b int
+	buf    int
+	c_idx  int
+	seen   [4]int
+	tmp    [4]int
+	states LawDporStateSet
+}
+
+fn law_dpor_reset(_ check.Seed, ud voidptr) ! {
+	mut m := unsafe { &LawDporScenario(ud) }
+	for i := 0; i < 8; i++ {
+		m.regs[i] = 0
+	}
+	for i := 0; i < 4; i++ {
+		m.seen[i] = 0
+		m.tmp[i] = 0
+	}
+	m.lock_a = -1
+	m.lock_b = -1
+	m.buf = 0
+	m.c_idx = 0
+}
+
+fn law_dpor_probe(actor int, step int, _ &clock.ManualClock, ud voidptr) DporProbeResult {
+	m := unsafe { &LawDporScenario(ud) }
+	match m.kind {
+		3, 4 {
+			// AB-BA (+ optional independent actor 2). kind=4 uses opaque blocked probe.
+			if actor == 2 {
+				return dpor_enabled()
+			}
+			if actor == 0 {
+				if step == 0 {
+					return if m.lock_a == -1 {
+						dpor_enabled()
+					} else if m.kind == 4 {
+						dpor_blocked_opaque()
+					} else {
+						dpor_blocked_access(1, .write)
+					}
+				}
+				if step == 1 {
+					return if m.lock_b == -1 {
+						dpor_enabled()
+					} else if m.kind == 4 {
+						dpor_blocked_opaque()
+					} else {
+						dpor_blocked_access(2, .write)
+					}
+				}
+				return dpor_enabled()
+			}
+			if step == 0 {
+				return if m.lock_b == -1 {
+					dpor_enabled()
+				} else if m.kind == 4 {
+					dpor_blocked_opaque()
+				} else {
+					dpor_blocked_access(2, .write)
+				}
+			}
+			if step == 1 {
+				return if m.lock_a == -1 {
+					dpor_enabled()
+				} else if m.kind == 4 {
+					dpor_blocked_opaque()
+				} else {
+					dpor_blocked_access(1, .write)
+				}
+			}
+			return dpor_enabled()
+		}
+		6 {
+			// EnableChain: actor 2 blocked until regs[0] == 1.
+			if actor == 2 {
+				return if m.regs[0] == 1 { dpor_enabled() } else { dpor_blocked_access(1, .read) }
+			}
+			return dpor_enabled()
+		}
+		7 {
+			// DynamicDisable (actor 1 guarded): actor 1 blocked once regs[0] != 0.
+			if actor == 1 {
+				return if m.regs[0] == 0 { dpor_enabled() } else { dpor_blocked_access(1, .read) }
+			}
+			return dpor_enabled()
+		}
+		12 {
+			// Reversed DynamicDisable (actor 0 guarded): actor 0 blocked once regs[0] != 0.
+			if actor == 0 {
+				return if m.regs[0] == 0 { dpor_enabled() } else { dpor_blocked_access(1, .read) }
+			}
+			return dpor_enabled()
+		}
+		9 {
+			// Bounded buffer (cap 1): actors 0,1 produce; actor 2 consumes twice.
+			if actor < 2 {
+				return if m.buf == 0 { dpor_enabled() } else { dpor_blocked_access(1, .write) }
+			}
+			return if m.buf != 0 { dpor_enabled() } else { dpor_blocked_access(1, .write) }
+		}
+		else {
+			return dpor_enabled()
+		}
+	}
+}
+
+fn law_dpor_step(actor int, step int, _ &clock.ManualClock, ud voidptr) DporStepResult {
+	mut m := unsafe { &LawDporScenario(ud) }
+	match m.kind {
+		0, 1 {
+			// 0 = independent 3xK; 1 = partial conflict (last op shared on res 100).
+			shared := m.kind == 1 && step == m.ops_per_actor - 1
+			res_id := if shared { u64(100) } else { u64(actor + 1) }
+			if shared {
+				m.regs[7] = m.regs[7] * 31 + (actor + 1) * 7 + step
+			} else {
+				m.regs[actor] += step + 1
+			}
+			st := if step + 1 >= m.ops_per_actor {
+				ActorStepStatus.completed
+			} else {
+				ActorStepStatus.yielded
+			}
+			return dpor_step_access(st, res_id, .write)
+		}
+		2 {
+			// Lost-update / ABA (3 actors: R(1), W(1)).
+			if step == 0 {
+				m.tmp[actor] = m.regs[0]
+				m.seen[actor] = m.regs[0]
+				return dpor_step_access(.yielded, 1, .read)
+			}
+			m.regs[0] = m.tmp[actor] + (actor + 1)
+			return dpor_step_access(.completed, 1, .write)
+		}
+		3, 4 {
+			// AB-BA deadlock + independent actor 2.
+			if actor == 2 {
+				m.regs[2] += step + 1
+				st := if step >= 1 { ActorStepStatus.completed } else { ActorStepStatus.yielded }
+				return dpor_step_access(st, 99, .write)
+			}
+			if actor == 0 {
+				if step == 0 {
+					m.lock_a = 0
+					return dpor_step_access(.yielded, 1, .write)
+				}
+				if step == 1 {
+					m.lock_b = 0
+					m.regs[0] = m.regs[0] * 10 + 1
+					return dpor_step_access(.yielded, 2, .write)
+				}
+				m.lock_b = -1
+				m.lock_a = -1
+				return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .write },
+					ResourceAccess{ resource_id: 2, kind: .write })
+			}
+			if step == 0 {
+				m.lock_b = 1
+				return dpor_step_access(.yielded, 2, .write)
+			}
+			if step == 1 {
+				m.lock_a = 1
+				m.regs[0] = m.regs[0] * 10 + 2
+				return dpor_step_access(.yielded, 1, .write)
+			}
+			m.lock_a = -1
+			m.lock_b = -1
+			return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .write },
+				ResourceAccess{ resource_id: 2, kind: .write })
+		}
+		5 {
+			// Abdulla et al. 3-actor R/W chain: p0 R(1); W(2), p1 W(2), p2 W(1).
+			if actor == 0 {
+				if step == 0 {
+					m.seen[0] = m.regs[0]
+					return dpor_step_access(.yielded, 1, .read)
+				}
+				m.regs[1] = m.seen[0] + 1
+				return dpor_step_access(.completed, 2, .write)
+			}
+			if actor == 1 {
+				m.regs[1] = 10
+				return dpor_step_access(.completed, 2, .write)
+			}
+			m.regs[0] = 1
+			return dpor_step_access(.completed, 1, .write)
+		}
+		6 {
+			// EnableChain: p0 W(2), p1 W(1) enables p2, p2 R(2).
+			if actor == 0 {
+				m.regs[1] = 1
+				return dpor_step_access(.completed, 2, .write)
+			}
+			if actor == 1 {
+				m.regs[0] = 1
+				return dpor_step_access(.completed, 1, .write)
+			}
+			m.seen[2] = m.regs[1]
+			return dpor_step_access(.completed, 2, .read)
+		}
+		7 {
+			// DynamicDisable (actor 1 guarded; enabled step declares guard read on res 1!).
+			if actor == 0 {
+				m.regs[0] = 1
+				return dpor_step_access(.completed, 1, .write)
+			}
+			m.regs[1] = 1
+			return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .read },
+				ResourceAccess{ resource_id: 2, kind: .write })
+		}
+		12 {
+			// Reversed DynamicDisable (actor 0 guarded; enabled step declares guard read on res 1!).
+			if actor == 1 {
+				m.regs[0] = 1
+				return dpor_step_access(.completed, 1, .write)
+			}
+			m.regs[1] = 1
+			return dpor_step_access2(.completed, ResourceAccess{ resource_id: 1, kind: .read },
+				ResourceAccess{ resource_id: 2, kind: .write })
+		}
+		13 {
+			// Adv's 3-actor dynamic conditional counterexample (x=regs[0], y=regs[1], z=regs[2]):
+			// actor 0 (A): if z==0 { y=x; Rz,Rx,Wy } else { Rz }
+			// actor 1 (b;c): step0 local_pure; step1 z=1, fail iff y==1 (Wz,Ry)
+			// actor 2 (C): x=1 (Wx)
+			if actor == 0 {
+				if m.regs[2] == 0 {
+					m.regs[1] = m.regs[0]
+					mut accs := [max_dpor_step_accesses]ResourceAccess{}
+					accs[0] = ResourceAccess{ resource_id: 3, kind: .read }
+					accs[1] = ResourceAccess{ resource_id: 1, kind: .read }
+					accs[2] = ResourceAccess{ resource_id: 2, kind: .write }
+					return DporStepResult{
+						status:       .completed
+						effect:       .resource_list
+						access_count: 3
+						accesses:     accs
+					}
+				}
+				return dpor_step_access(.completed, 3, .read)
+			}
+			if actor == 1 {
+				if step == 0 {
+					return dpor_step_local(.yielded, 0, 0)
+				}
+				m.regs[2] = 1
+				st := if m.regs[1] == 1 {
+					ActorStepStatus.failed
+				} else {
+					ActorStepStatus.completed
+				}
+				mut res := dpor_step_access2(st, ResourceAccess{ resource_id: 3, kind: .write },
+					ResourceAccess{ resource_id: 2, kind: .read })
+				if st == .failed {
+					return DporStepResult{
+						status:       .failed
+						error_code:   741
+						effect:       res.effect
+						access_count: res.access_count
+						accesses:     res.accesses
+					}
+				}
+				return res
+			}
+			m.regs[0] = 1
+			return dpor_step_access(.completed, 1, .write)
+		}
+		14 {
+			// EarlyFailIndep: actor 0 fails locally; independent actor 1 writes regs[0]=1.
+			if actor == 0 {
+				return dpor_step_local(.failed, 0, 742)
+			}
+			m.regs[0] = 1
+			return dpor_step_access(.completed, 1, .write)
+		}
+		8 {
+			// Data-dependent dynamic resource: p0 R(1); if 0 W(2) else W(3); p1 W(1); p2 W(2), W(3).
+			if actor == 0 {
+				if step == 0 {
+					m.seen[0] = m.regs[0]
+					return dpor_step_access(.yielded, 1, .read)
+				}
+				if m.seen[0] == 0 {
+					m.regs[1] = 1
+					return dpor_step_access(.completed, 2, .write)
+				}
+				m.regs[2] = 1
+				return dpor_step_access(.completed, 3, .write)
+			}
+			if actor == 1 {
+				m.regs[0] = 1
+				return dpor_step_access(.completed, 1, .write)
+			}
+			if step == 0 {
+				m.regs[1] = 2
+				return dpor_step_access(.yielded, 2, .write)
+			}
+			m.regs[2] = 2
+			return dpor_step_access(.completed, 3, .write)
+		}
+		9 {
+			// Bounded buffer (cap 1).
+			if actor < 2 {
+				m.buf = actor + 1
+				return dpor_step_access(.completed, 1, .write)
+			}
+			m.seen[m.c_idx] = m.buf
+			m.c_idx++
+			m.buf = 0
+			st := if step >= 1 { ActorStepStatus.completed } else { ActorStepStatus.yielded }
+			return dpor_step_access(st, 1, .write)
+		}
+		10 {
+			// 3 Readers + 1 Writer (4 actors).
+			if actor < 3 {
+				m.seen[actor] = m.regs[0]
+				return dpor_step_access(.completed, 1, .read)
+			}
+			m.regs[0] = 7
+			return dpor_step_access(.completed, 1, .write)
+		}
+		else {
+			// kind 11: Conservative opaque_global + advance_ns > 0 conflict (3 actors).
+			m.regs[0] = m.regs[0] * 10 + (actor + 1)
+			if actor == 0 {
+				return dpor_step_opaque(.completed, 0, 0)
+			}
+			if actor == 1 {
+				return dpor_step_local(.completed, 10, 0)
+			}
+			return dpor_step_local(.completed, 0, 0)
+		}
+	}
+}
+
+fn law_dpor_terminal(status ScheduleStatus, _ int, _ &clock.ManualClock, ud voidptr) {
+	mut m := unsafe { &LawDporScenario(ud) }
+	mut h := u64(0x9e3779b97f4a7c15) ^ (u64(int(status)) << 56)
+	for i := 0; i < 8; i++ {
+		h = h * u64(0x100000001b3) ^ u64(m.regs[i])
+	}
+	for i := 0; i < 4; i++ {
+		h = h * u64(0x100000001b3) ^ u64(m.seen[i])
+	}
+	h = h * u64(0x100000001b3) ^ u64(m.lock_a + 2) ^ (u64(m.lock_b + 2) << 8)
+	m.states.add(h)
+}
+
+// Independent recursive exhaustive enumerator (does not share explore_dpor's driver or replay loop).
+struct IndepOracleOut {
+mut:
+	schedules int
+	deadlocks int
+	failures  int
+	states    LawDporStateSet
+}
+
+fn law_dpor_indep_dfs(seed check.Seed, wall clock.Timestamp, actor_count int, max_steps int, kind int, ops int, mut prefix []int, mut out IndepOracleOut) ! {
+	mut sc := LawDporScenario{
+		kind:          kind
+		ops_per_actor: ops
+	}
+	law_dpor_reset(seed, voidptr(&sc))!
+	mut mclk := clock.new_manual_clock(wall, 0)!
+	defer {
+		mclk.destroy()
+	}
+	mut steps := []int{len: actor_count}
+	mut comp := []bool{len: actor_count}
+	defer {
+		unsafe {
+			steps.free()
+			comp.free()
+		}
+	}
+	for a in prefix {
+		res := law_dpor_step(a, steps[a], &mclk, voidptr(&sc))
+		steps[a]++
+		if res.status == .completed {
+			comp[a] = true
+		} else if res.status == .failed {
+			out.schedules++
+			out.failures++
+			law_dpor_terminal(.actor_failed, prefix.len, &mclk, voidptr(&sc))
+			for h in sc.states.hashes {
+				out.states.add(h)
+			}
+			sc.states.destroy()
+			return
+		}
+	}
+	mut all_done := true
+	mut enabled := []int{cap: actor_count}
+	defer {
+		unsafe { enabled.free() }
+	}
+	for a := 0; a < actor_count; a++ {
+		if comp[a] {
+			continue
+		}
+		all_done = false
+		if law_dpor_probe(a, steps[a], &mclk, voidptr(&sc)).availability == .enabled {
+			enabled << a
+		}
+	}
+	if all_done {
+		out.schedules++
+		law_dpor_terminal(.completed, prefix.len, &mclk, voidptr(&sc))
+		for h in sc.states.hashes {
+			out.states.add(h)
+		}
+		sc.states.destroy()
+		return
+	}
+	if enabled.len == 0 {
+		out.schedules++
+		out.deadlocks++
+		law_dpor_terminal(.deadlocked, prefix.len, &mclk, voidptr(&sc))
+		for h in sc.states.hashes {
+			out.states.add(h)
+		}
+		sc.states.destroy()
+		return
+	}
+	if prefix.len >= max_steps {
+		out.schedules++
+		law_dpor_terminal(.step_budget_exhausted, prefix.len, &mclk, voidptr(&sc))
+		for h in sc.states.hashes {
+			out.states.add(h)
+		}
+		sc.states.destroy()
+		return
+	}
+	sc.states.destroy()
+	for a in enabled {
+		prefix << a
+		law_dpor_indep_dfs(seed, wall, actor_count, max_steps, kind, ops, mut prefix, mut out)!
+		prefix.delete_last()
+	}
+}
+
+fn test_law_dpor_completeness_oracle_against_exhaustive() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(2026, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	// (kind, actors, ops, max_steps, max_schedules)
+	// Verified WITHOUT budget truncation against BOTH independent recursive oracle AND .exhaustive_none!
+	cases := [
+		[0, 3, 3, 9, 2000]!, // 3x3 independent: 1680 -> 1
+		[1, 3, 3, 9, 2000]!, // 3x3 partial(last): 1680 -> 6
+		[2, 3, 2, 8, 2000]!, // Lost-update/ABA: 90 -> 36
+		[3, 3, 3, 10, 2000]!, // AB-BA + independent actor: 68 -> 3
+		[4, 2, 3, 8, 2000]!, // AB-BA opaque blocked: 4 -> 3
+		[5, 3, 2, 8, 2000]!, // Abdulla 3-actor R/W chain: 12 -> 4
+		[6, 3, 1, 8, 2000]!, // EnableChain: 3 -> 2
+		[7, 2, 1, 8, 2000]!, // DynamicDisable (actor 1 guarded): 2 -> 2
+		[8, 3, 2, 8, 2000]!, // DynResourceSelect: 30 -> 4
+		[9, 3, 2, 8, 2000]!, // ProdCons buf=1: 2 -> 2
+		[10, 4, 1, 8, 2000]!, // 3 Readers + 1 Writer: 24 -> 8
+		[11, 3, 1, 6, 2000]!, // Opaque + advance_ns > 0: 6 -> 6 (zero unsound pruning)
+		[12, 2, 1, 8, 2000]!, // Reversed DynamicDisable (actor 0 guarded): 2 -> 2
+		[13, 3, 2, 6, 2000]!, // Adv 3-actor dynamic conditional failure: 12 -> <= 6, finds failure!
+		[14, 2, 1, 4, 2000]!, // EarlyFailIndep: preserves both (fail, x=0) and (fail, x=1)!
+	]!
+
+	for c in cases {
+		mut sc_ex := LawDporScenario{
+			kind:          c[0]
+			ops_per_actor: c[2]
+		}
+		mut sc_dp := LawDporScenario{
+			kind:          c[0]
+			ops_per_actor: c[2]
+		}
+		mut rep_ex := explore_dpor(DporConfig{
+			seed:            seed
+			actor_count:     c[1]
+			max_steps:       c[3]
+			max_schedules:   c[4]
+			reduction:       .exhaustive_none
+			stop_policy:     .explore_all
+			initial_wall:    wall
+			initial_mono_ns: 0
+		}, law_dpor_reset, law_dpor_probe, law_dpor_step, unsafe { nil }, law_dpor_terminal,
+			voidptr(&sc_ex)) or {
+			sc_ex.states.destroy()
+			sc_dp.states.destroy()
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		mut rep_dp := explore_dpor(DporConfig{
+			seed:            seed
+			actor_count:     c[1]
+			max_steps:       c[3]
+			max_schedules:   c[4]
+			reduction:       .dpor_sleep_sets
+			stop_policy:     .explore_all
+			initial_wall:    wall
+			initial_mono_ns: 0
+		}, law_dpor_reset, law_dpor_probe, law_dpor_step, unsafe { nil }, law_dpor_terminal,
+			voidptr(&sc_dp)) or {
+			rep_ex.destroy()
+			sc_ex.states.destroy()
+			sc_dp.states.destroy()
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+
+		// Independent recursive oracle cross-check on all models (skip 1680-leaf grids only? No, 1680 takes <1ms!).
+		mut indep := IndepOracleOut{}
+		mut pref := []int{cap: c[3]}
+		law_dpor_indep_dfs(seed, wall, c[1], c[3], c[0], c[2], mut pref, mut indep) or {
+			unsafe { pref.free() }
+			indep.states.destroy()
+			rep_ex.destroy()
+			rep_dp.destroy()
+			sc_ex.states.destroy()
+			sc_dp.states.destroy()
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		unsafe { pref.free() }
+
+		assert !rep_ex.budget_exhausted && !rep_dp.budget_exhausted
+		assert rep_ex.schedules_run == indep.schedules
+		assert rep_ex.status == rep_dp.status
+		assert (rep_ex.deadlocks_found > 0) == (rep_dp.deadlocks_found > 0)
+		assert (rep_ex.deadlocks_found > 0) == (indep.deadlocks > 0)
+		assert (rep_ex.violations_found > 0) == (rep_dp.violations_found > 0)
+		assert (rep_dp.violations_found > 0) == ((indep.deadlocks + indep.failures) > 0)
+		assert rep_dp.schedules_run <= rep_ex.schedules_run
+		assert law_dpor_sets_equal(indep.states.hashes, sc_ex.states.hashes)
+		assert law_dpor_sets_equal(indep.states.hashes, sc_dp.states.hashes)
+		indep.states.destroy()
+
+		if c[0] == 0 {
+			assert rep_ex.schedules_run == 1680 && rep_dp.schedules_run == 1
+		} else if c[0] == 1 {
+			assert rep_ex.schedules_run == 1680 && rep_dp.schedules_run == 6
+		} else if c[0] == 3 {
+			assert rep_ex.schedules_run == 68 && rep_dp.schedules_run == 3
+		} else if c[0] == 11 {
+			// Conservative opaque + clock advance must explore all 6 permutations.
+			assert rep_dp.schedules_run == 6 && sc_dp.states.hashes.len == 6
+		} else if c[0] == 13 {
+			// Adv 3-actor dynamic conditional counterexample MUST find the reachable failure.
+			assert rep_dp.status == .found_violation && rep_dp.violations_found >= 1
+			assert sc_dp.states.hashes.len == 2
+		} else if c[0] == 14 {
+			// EarlyFailIndep MUST preserve both failing states (x=0 and x=1).
+			assert rep_dp.status == .found_violation && sc_dp.states.hashes.len == 2
+		}
+
+		if rep_dp.has_failing_trace {
+			rr := replay_dpor_trace(&rep_dp.failing_trace, law_dpor_reset, law_dpor_probe,
+				law_dpor_step, unsafe { nil }, voidptr(&sc_dp)) or {
+				rep_ex.destroy()
+				rep_dp.destroy()
+				sc_ex.states.destroy()
+				sc_dp.states.destroy()
+				errors.destroy_error(err)
+				assert false
+				return
+			}
+			assert rr.status == rep_dp.failing_trace.terminal_status
+		}
+
+		rep_ex.destroy()
+		rep_dp.destroy()
+		sc_ex.states.destroy()
+		sc_dp.states.destroy()
+	}
+
+	// Verify 3x4 independent (analytic 34,650 -> 1) and 3x4 partial (analytic 34,650 -> 6, 6 distinct states).
+	mut g34_i := LawDporScenario{
+		kind:          0
+		ops_per_actor: 4
+	}
+	mut rep34_i := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     3
+		max_steps:       12
+		max_schedules:   64
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, law_dpor_reset, law_dpor_probe, law_dpor_step, unsafe { nil }, law_dpor_terminal,
+		voidptr(&g34_i)) or {
+		g34_i.states.destroy()
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep34_i.passed && rep34_i.schedules_run == 1 && g34_i.states.hashes.len == 1
+	rep34_i.destroy()
+	g34_i.states.destroy()
+
+	mut g34_p := LawDporScenario{
+		kind:          1
+		ops_per_actor: 4
+	}
+	mut rep34_p := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     3
+		max_steps:       12
+		max_schedules:   64
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, law_dpor_reset, law_dpor_probe, law_dpor_step, unsafe { nil }, law_dpor_terminal,
+		voidptr(&g34_p)) or {
+		g34_p.states.destroy()
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep34_p.passed && rep34_p.schedules_run == 6 && g34_p.states.hashes.len == 6
+	rep34_p.destroy()
+	g34_p.states.destroy()
+}
