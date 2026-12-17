@@ -148,12 +148,12 @@ fn validate_property_config[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T
 	}
 }
 
-fn compute_case_size(min_size int, max_size int, attempt_index int) int {
+fn compute_case_size(min_size int, max_size int, attempt_index u64) int {
 	if min_size == max_size {
 		return min_size
 	}
 	span := (u64(max_size) - u64(min_size)) + u64(1)
-	return int(u64(min_size) + (u64(attempt_index) % span))
+	return int(u64(min_size) + (attempt_index % span))
 }
 
 // run_property executes a property test with deterministic seed derivation and shrinking.
@@ -161,10 +161,10 @@ pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrin
 	validate_property_config(cfg, gen, prop, shrinker, drop_fn)!
 	mut cases_run := 0
 	mut discards := 0
-	mut attempt_index := 0
+	mut attempt_index := u64(0)
 	for cases_run < cfg.cases {
 		size := compute_case_size(cfg.min_size, cfg.max_size, attempt_index)
-		case_seed := cfg.seed.derive(u64(attempt_index))!
+		case_seed := cfg.seed.derive(attempt_index)!
 		mut val := gen.sample(case_seed, size) or {
 			errors.destroy_error(err)
 			return PropertyReport[T]{
@@ -199,9 +199,8 @@ pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrin
 			if cfg.value_lifetime == .owned_drop {
 				drop_fn(mut val)
 			}
-			discards++
-			attempt_index++
-			if discards > cfg.max_discards {
+			if discards >= cfg.max_discards {
+				reported_discards := if discards < max_int { discards + 1 } else { discards }
 				return PropertyReport[T]{
 					lifetime:  cfg.value_lifetime
 					drop_fn:   drop_fn
@@ -209,14 +208,17 @@ pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrin
 					passed:    false
 					root_seed: cfg.seed
 					cases_run: cases_run
-					discards:  discards
+					discards:  reported_discards
 				}
 			}
+			discards++
+			attempt_index++
 			continue
 		}
 		// v.status == .fail
 		mut best := val
 		orig_code := v.failure_code
+		mut best_code := orig_code
 		mut shrink_steps := 0
 		mut shrink_attempts := 0
 		mut budget_exhausted := false
@@ -248,6 +250,7 @@ pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrin
 						drop_fn(mut best)
 					}
 					best = cand
+					best_code = cv.failure_code
 					shrink_steps++
 					cand_attempt = 0
 				} else {
@@ -272,7 +275,7 @@ pub fn run_property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrin
 			shrink_steps:            shrink_steps
 			shrink_attempts:         shrink_attempts
 			shrink_budget_exhausted: budget_exhausted
-			failure_code:            orig_code
+			failure_code:            best_code
 			has_counterexample:      true
 			counterexample:          best
 		}

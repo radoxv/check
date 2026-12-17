@@ -223,7 +223,7 @@ pub fn run_stress[I, O](mut parent_ctx bctx.Context, cfg StressConfig, op_fn Str
 		}
 	}
 
-	_ = grp.wait(mut parent_ctx) or {
+	rep := grp.wait(mut parent_ctx) or {
 		gate.abort()
 		if parent_ctx.cause_code() != 0 {
 			errors.destroy_error(err)
@@ -234,6 +234,12 @@ pub fn run_stress[I, O](mut parent_ctx bctx.Context, cfg StressConfig, op_fn Str
 			return errors.new_literal(err_stress_failed, .conflict, 'stress test failed')
 		}
 		return err
+	}
+	if parent_ctx.cause_code() != 0 {
+		parent_ctx.check()!
+	}
+	if rep.succeeded != cfg.worker_count || rep.failed != 0 || rep.canceled != 0 {
+		return errors.new_literal(err_stress_failed, .conflict, 'stress test failed')
 	}
 
 	keep_hist = true

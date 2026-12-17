@@ -294,10 +294,12 @@ pub fn property[T](cfg PropertyConfig, gen Gen[T], prop PropertyFn[T], shrinker 
   - Returning `Verdict{ status: .unset }` fails closed immediately with
     `err_invalid_verdict` (`40011`) after dropping any live owned value —
     never misreported as `.passed` or `.falsified`.
-  - In `run_property`, `case_seed = cfg.seed.derive(u64(attempt_index))` uses
+  - In `run_property`, `case_seed = cfg.seed.derive(attempt_index)` uses
     the stable attempt counter across passes and discards so replaying
     `gen.sample(report.failing_seed, report.failing_case_size)` reproduces the
-    exact original input.
+    exact original input. Under `.any_fail`, `PropertyReport.failure_code`
+    (and `ModelReport.failure_code` in `run_model`) records the failure code
+    of the final minimized counterexample / command sequence.
   - `property` returns `PropertyReport[T]` only on `.passed`; otherwise it
     calls `rep.destroy()` and returns `err_property_failed` (`40007`) on
     `.falsified`, `err_discards_exhausted` (`40008`) on `.exhausted_discards`,

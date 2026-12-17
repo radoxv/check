@@ -897,72 +897,351 @@ fn (st SliceScanState) finalize(total int, mean_abs f64, rms f64, actual_backend
 	}
 }
 
+// Fixed-width Kulisch integer superaccumulators (0 heap allocations):
+// - sum_abs: 36 x u64 = 2304 bits in units of 2^-1074 (covers sum of up to 2^63 finite |a-r| < 2^2162)
+// - sum_sq:  70 x u64 = 4480 bits in units of 2^-2148 (covers sum of up to 2^63 finite (a-r)^2 < 2^4261)
+const kulisch_abs_limbs = 36
+const kulisch_sq_limbs = 70
+
 struct ScaledErrAgg {
 mut:
-	scale   f64
 	count   u64
-	sum_u   f64
-	comp_u  f64
-	sum_u2  f64
-	comp_u2 f64
+	sum_abs [kulisch_abs_limbs]u64
+	sum_sq  [kulisch_sq_limbs]u64
 }
 
-fn (mut agg ScaledErrAgg) add(e f64) {
-	if !math.is_finite(e) {
+@[inline]
+fn decode_f64_mag(b u64) (u64, int) {
+	exp_raw := int((b >> 52) & u64(0x7ff))
+	mant := b & f64_mant_mask
+	if exp_raw == 0 {
+		return mant, 0
+	}
+	return (u64(1) << 52) | mant, exp_raw - 1
+}
+
+@[inline]
+fn mul_u64_wide(a u64, b u64) (u64, u64) {
+	a_lo := a & u64(0xffffffff)
+	a_hi := a >> 32
+	b_lo := b & u64(0xffffffff)
+	b_hi := b >> 32
+	p0 := a_lo * b_lo
+	p1 := a_lo * b_hi
+	p2 := a_hi * b_lo
+	p3 := a_hi * b_hi
+	mid := (p0 >> 32) + (p1 & u64(0xffffffff)) + (p2 & u64(0xffffffff))
+	lo := (mid << 32) | (p0 & u64(0xffffffff))
+	hi := p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+	return hi, lo
+}
+
+fn (mut agg ScaledErrAgg) add_abs_u64_at(val u64, bit_off int) {
+	if val == 0 {
 		return
 	}
+	w := bit_off >> 6
+	s := bit_off & 63
+	lo := val << u64(s)
+	hi := if s == 0 { u64(0) } else { val >> u64(64 - s) }
+	cur0 := agg.sum_abs[w] + lo
+	mut carry := if cur0 < lo { u64(1) } else { u64(0) }
+	agg.sum_abs[w] = cur0
+	mut idx := w + 1
+	if (hi != 0 || carry != 0) && idx < kulisch_abs_limbs {
+		add1 := hi + carry
+		cur1 := agg.sum_abs[idx] + add1
+		carry = if cur1 < add1 { u64(1) } else { u64(0) }
+		agg.sum_abs[idx] = cur1
+		idx++
+		for carry != 0 && idx < kulisch_abs_limbs {
+			cur := agg.sum_abs[idx] + 1
+			carry = if cur == 0 { u64(1) } else { u64(0) }
+			agg.sum_abs[idx] = cur
+			idx++
+		}
+	}
+}
+
+fn (mut agg ScaledErrAgg) sub_abs_u64_at(val u64, bit_off int) {
+	if val == 0 {
+		return
+	}
+	w := bit_off >> 6
+	s := bit_off & 63
+	lo := val << u64(s)
+	hi := if s == 0 { u64(0) } else { val >> u64(64 - s) }
+	mut borrow := if agg.sum_abs[w] < lo { u64(1) } else { u64(0) }
+	agg.sum_abs[w] -= lo
+	mut idx := w + 1
+	if (hi != 0 || borrow != 0) && idx < kulisch_abs_limbs {
+		sub1 := hi + borrow
+		next_borrow := if agg.sum_abs[idx] < sub1 { u64(1) } else { u64(0) }
+		agg.sum_abs[idx] -= sub1
+		borrow = next_borrow
+		idx++
+		for borrow != 0 && idx < kulisch_abs_limbs {
+			if agg.sum_abs[idx] == 0 {
+				agg.sum_abs[idx] = max_u64
+				idx++
+			} else {
+				agg.sum_abs[idx]--
+				borrow = 0
+			}
+		}
+	}
+}
+
+fn (mut agg ScaledErrAgg) add_sq_u64_at(val u64, bit_off int) {
+	if val == 0 {
+		return
+	}
+	w := bit_off >> 6
+	s := bit_off & 63
+	lo := val << u64(s)
+	hi := if s == 0 { u64(0) } else { val >> u64(64 - s) }
+	cur0 := agg.sum_sq[w] + lo
+	mut carry := if cur0 < lo { u64(1) } else { u64(0) }
+	agg.sum_sq[w] = cur0
+	mut idx := w + 1
+	if (hi != 0 || carry != 0) && idx < kulisch_sq_limbs {
+		add1 := hi + carry
+		cur1 := agg.sum_sq[idx] + add1
+		carry = if cur1 < add1 { u64(1) } else { u64(0) }
+		agg.sum_sq[idx] = cur1
+		idx++
+		for carry != 0 && idx < kulisch_sq_limbs {
+			cur := agg.sum_sq[idx] + 1
+			carry = if cur == 0 { u64(1) } else { u64(0) }
+			agg.sum_sq[idx] = cur
+			idx++
+		}
+	}
+}
+
+fn (mut agg ScaledErrAgg) sub_sq_u64_at(val u64, bit_off int) {
+	if val == 0 {
+		return
+	}
+	w := bit_off >> 6
+	s := bit_off & 63
+	lo := val << u64(s)
+	hi := if s == 0 { u64(0) } else { val >> u64(64 - s) }
+	mut borrow := if agg.sum_sq[w] < lo { u64(1) } else { u64(0) }
+	agg.sum_sq[w] -= lo
+	mut idx := w + 1
+	if (hi != 0 || borrow != 0) && idx < kulisch_sq_limbs {
+		sub1 := hi + borrow
+		next_borrow := if agg.sum_sq[idx] < sub1 { u64(1) } else { u64(0) }
+		agg.sum_sq[idx] -= sub1
+		borrow = next_borrow
+		idx++
+		for borrow != 0 && idx < kulisch_sq_limbs {
+			if agg.sum_sq[idx] == 0 {
+				agg.sum_sq[idx] = max_u64
+				idx++
+			} else {
+				agg.sum_sq[idx]--
+				borrow = 0
+			}
+		}
+	}
+}
+
+fn (mut agg ScaledErrAgg) add_sq_u128_at(hi u64, lo u64, bit_off int) {
+	agg.add_sq_u64_at(lo, bit_off)
+	if hi != 0 {
+		agg.add_sq_u64_at(hi, bit_off + 64)
+	}
+}
+
+fn (mut agg ScaledErrAgg) sub_sq_u128_at(hi u64, lo u64, bit_off int) {
+	agg.sub_sq_u64_at(lo, bit_off)
+	if hi != 0 {
+		agg.sub_sq_u64_at(hi, bit_off + 64)
+	}
+}
+
+fn (agg &ScaledErrAgg) cmp_abs_lsh1_vs_u128_at(w0 u64, w1 u64, right_bit_off int) int {
+	rw := right_bit_off >> 6
+	rs := right_bit_off & 63
+	r0 := w0 << u64(rs)
+	r1 := if rs == 0 { w1 } else { (w0 >> u64(64 - rs)) | (w1 << u64(rs)) }
+	r2 := if rs == 0 { u64(0) } else { w1 >> u64(64 - rs) }
+	for idx := kulisch_abs_limbs - 1; idx >= 0; idx-- {
+		mut lv := agg.sum_abs[idx] << 1
+		if idx > 0 {
+			lv |= agg.sum_abs[idx - 1] >> 63
+		}
+		rv := if idx == rw {
+			r0
+		} else if idx == rw + 1 {
+			r1
+		} else if idx == rw + 2 {
+			r2
+		} else {
+			u64(0)
+		}
+		if lv > rv {
+			return 1
+		}
+		if lv < rv {
+			return -1
+		}
+	}
+	return 0
+}
+
+fn (agg &ScaledErrAgg) cmp_sq_lsh2_vs_u192_at(w0 u64, w1 u64, w2 u64, right_bit_off int) int {
+	rw := right_bit_off >> 6
+	rs := right_bit_off & 63
+	r0 := w0 << u64(rs)
+	r1 := if rs == 0 { w1 } else { (w0 >> u64(64 - rs)) | (w1 << u64(rs)) }
+	r2 := if rs == 0 { w2 } else { (w1 >> u64(64 - rs)) | (w2 << u64(rs)) }
+	r3 := if rs == 0 { u64(0) } else { w2 >> u64(64 - rs) }
+	for idx := kulisch_sq_limbs - 1; idx >= 0; idx-- {
+		mut lv := agg.sum_sq[idx] << 2
+		if idx > 0 {
+			lv |= agg.sum_sq[idx - 1] >> 62
+		}
+		rv := if idx == rw {
+			r0
+		} else if idx == rw + 1 {
+			r1
+		} else if idx == rw + 2 {
+			r2
+		} else if idx == rw + 3 {
+			r3
+		} else {
+			u64(0)
+		}
+		if lv > rv {
+			return 1
+		}
+		if lv < rv {
+			return -1
+		}
+	}
+	return 0
+}
+
+fn (mut agg ScaledErrAgg) add_finite_diff(a_raw f64, r_raw f64, sub_pol SubnormalPolicy) {
+	a_b0 := math.f64_bits(a_raw)
+	r_b0 := math.f64_bits(r_raw)
+	if f64_is_nan_bits(a_b0) || f64_is_nan_bits(r_b0) {
+		return
+	}
+	a_inf := f64_is_inf_bits(a_b0)
+	r_inf := f64_is_inf_bits(r_b0)
+	if a_inf || r_inf {
+		if a_inf && r_inf && (a_b0 & f64_sign_mask) == (r_b0 & f64_sign_mask) {
+			agg.count++
+		}
+		return
+	}
+	a_bits := f64_ftz_bits(a_b0, sub_pol)
+	r_bits := f64_ftz_bits(r_b0, sub_pol)
 	agg.count++
-	if e == 0.0 {
+	a_mag := a_bits & f64_mag_mask
+	r_mag := r_bits & f64_mag_mask
+	if a_mag == 0 && r_mag == 0 {
 		return
 	}
-	if agg.scale == 0.0 {
-		agg.scale = e
-		agg.sum_u = 1.0
-		agg.comp_u = 0.0
-		agg.sum_u2 = 1.0
-		agg.comp_u2 = 0.0
+	a_neg := (a_bits & f64_sign_mask) != 0
+	r_neg := (r_bits & f64_sign_mask) != 0
+	if a_neg == r_neg && a_mag == r_mag {
 		return
 	}
-	mut u := 1.0
-	if e > agg.scale {
-		ratio := agg.scale / e
-		ratio2 := ratio * ratio
-		agg.sum_u *= ratio
-		agg.comp_u *= ratio
-		agg.sum_u2 *= ratio2
-		agg.comp_u2 *= ratio2
-		agg.scale = e
-	} else {
-		u = e / agg.scale
-	}
-	u2 := u * u
+	a_sig, a_sh := decode_f64_mag(a_bits)
+	r_sig, r_sh := decode_f64_mag(r_bits)
 
-	tu := agg.sum_u + u
-	if math.abs(agg.sum_u) >= u {
-		agg.comp_u += (agg.sum_u - tu) + u
+	// Exact |a - r| in units of 2^-1074.
+	if a_neg != r_neg {
+		agg.add_abs_u64_at(a_sig, a_sh)
+		agg.add_abs_u64_at(r_sig, r_sh)
+	} else if a_mag >= r_mag {
+		agg.add_abs_u64_at(a_sig, a_sh)
+		agg.sub_abs_u64_at(r_sig, r_sh)
 	} else {
-		agg.comp_u += (u - tu) + agg.sum_u
+		agg.add_abs_u64_at(r_sig, r_sh)
+		agg.sub_abs_u64_at(a_sig, a_sh)
 	}
-	agg.sum_u = tu
 
-	tu2 := agg.sum_u2 + u2
-	if math.abs(agg.sum_u2) >= u2 {
-		agg.comp_u2 += (agg.sum_u2 - tu2) + u2
-	} else {
-		agg.comp_u2 += (u2 - tu2) + agg.sum_u2
+	// Exact (a - r)^2 = a^2 + r^2 - 2*a*r in units of 2^-2148.
+	if a_sig != 0 {
+		ah, al := mul_u64_wide(a_sig, a_sig)
+		agg.add_sq_u128_at(ah, al, 2 * a_sh)
 	}
-	agg.sum_u2 = tu2
+	if r_sig != 0 {
+		rh, rl := mul_u64_wide(r_sig, r_sig)
+		agg.add_sq_u128_at(rh, rl, 2 * r_sh)
+	}
+	if a_sig != 0 && r_sig != 0 {
+		ch, cl := mul_u64_wide(a_sig, r_sig)
+		if a_neg != r_neg {
+			agg.add_sq_u128_at(ch, cl, a_sh + r_sh + 1)
+		} else {
+			agg.sub_sq_u128_at(ch, cl, a_sh + r_sh + 1)
+		}
+	}
 }
 
-fn (agg ScaledErrAgg) finalize() (f64, f64) {
-	if agg.count == 0 || agg.scale == 0.0 {
+fn (agg &ScaledErrAgg) is_zero() bool {
+	for i := 0; i < kulisch_abs_limbs; i++ {
+		if agg.sum_abs[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn (agg &ScaledErrAgg) finalize() (f64, f64) {
+	if agg.count == 0 || agg.is_zero() {
 		return 0.0, 0.0
 	}
-	n := f64(agg.count)
-	mean_u := (agg.sum_u + agg.comp_u) / n
-	mean_u2 := (agg.sum_u2 + agg.comp_u2) / n
-	mean_abs := agg.scale * mean_u
-	rms := agg.scale * math.sqrt(if mean_u2 < 0.0 { 0.0 } else { mean_u2 })
+	n := agg.count
+
+	// Exact 0-ULP IEEE-754 round-to-nearest-even mean via binary search over 63-bit float lattice:
+	// 2 * sum_abs <>= n * (2*sig + 1) * 2^sh.
+	mut lo := u64(0)
+	mut hi := f64_exp_mask
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		sig, sh := decode_f64_mag(mid)
+		two_sig_p1 := (sig << 1) | u64(1)
+		ph, pl := mul_u64_wide(n, two_sig_p1)
+		c := agg.cmp_abs_lsh1_vs_u128_at(pl, ph, sh)
+		if c > 0 || (c == 0 && (mid & u64(1)) != 0) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	mean_abs := math.f64_from_bits(lo)
+
+	// Exact 0-ULP IEEE-754 round-to-nearest-even RMS via binary search over 63-bit float lattice:
+	// 4 * sum_sq <>= n * (2*sig + 1)^2 * 2^(2*sh).
+	lo = 0
+	hi = f64_exp_mask
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		sig, sh := decode_f64_mag(mid)
+		two_sig_p1 := (sig << 1) | u64(1)
+		sq_h, sq_l := mul_u64_wide(two_sig_p1, two_sig_p1)
+		p0_h, p0_l := mul_u64_wide(sq_l, n)
+		p1_h, p1_l := mul_u64_wide(sq_h, n)
+		w0 := p0_l
+		w1 := p0_h + p1_l
+		c1 := if w1 < p0_h { u64(1) } else { u64(0) }
+		w2 := p1_h + c1
+		c := agg.cmp_sq_lsh2_vs_u192_at(w0, w1, w2, 2 * sh)
+		if c > 0 || (c == 0 && (mid & u64(1)) != 0) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	rms := math.f64_from_bits(lo)
 	return mean_abs, rms
 }
 
@@ -984,7 +1263,7 @@ pub fn compare_slices(actual []f64, reference []f64, tol Tolerance, mode Numeric
 	for i := 0; i < actual.len; i++ {
 		rep := compare(actual[i], reference[i], tol, mode)!
 		st.record(i, actual[i], reference[i], rep)
-		agg.add(rep.abs_err)
+		agg.add_finite_diff(actual[i], reference[i], mode.subnormal_policy)
 	}
 	mean_abs, rms := agg.finalize()
 	return st.finalize(actual.len, mean_abs, rms, actual_backend, reference_backend)
@@ -1045,7 +1324,7 @@ pub fn compare_with_oracle(inputs []f64, actual_fn ScalarOracleFn, actual_ud voi
 		r := oracle.eval_fn(x, oracle.user_data)!
 		rep := compare(a, r, tol, mode)!
 		st.record(i, a, r, rep)
-		agg.add(rep.abs_err)
+		agg.add_finite_diff(a, r, mode.subnormal_policy)
 	}
 	mean_abs, rms := agg.finalize()
 	return st.finalize(inputs.len, mean_abs, rms, actual_backend, oracle.lbl)
@@ -1231,38 +1510,44 @@ pub fn check_metamorphic_f64(inputs []f64, transform ScalarOracleFn, eval Scalar
 						rel_err:   if ok { 0.0 } else { math.inf(1) }
 						ulp:       ulp
 					}
-				} else if trans_out >= base_out {
-					ulp := ulp_distance_f64(trans_out, base_out, mode)!
-					rep = CompareReport{
-						passed:    true
-						reason:    .none_ok
-						actual:    trans_out
-						reference: base_out
-						abs_err:   0.0
-						rel_err:   0.0
-						ulp:       ulp
-					}
-				} else if relation == .monotone_non_decreasing_strict {
-					tmp := compare(trans_out, base_out, tol_exact(), mode)!
-					rep = CompareReport{
-						passed:    false
-						reason:    .order_violated
-						actual:    trans_out
-						reference: base_out
-						abs_err:   tmp.abs_err
-						rel_err:   tmp.rel_err
-						ulp:       tmp.ulp
-					}
 				} else {
-					tmp := compare(trans_out, base_out, tol, mode)!
-					rep = CompareReport{
-						passed:    tmp.passed
-						reason:    if tmp.passed { .none_ok } else { .order_violated }
-						actual:    trans_out
-						reference: base_out
-						abs_err:   tmp.abs_err
-						rel_err:   tmp.rel_err
-						ulp:       tmp.ulp
+					base_eff := math.f64_from_bits(f64_ftz_bits(math.f64_bits(base_out),
+						mode.subnormal_policy))
+					trans_eff := math.f64_from_bits(f64_ftz_bits(math.f64_bits(trans_out),
+						mode.subnormal_policy))
+					if trans_eff >= base_eff {
+						ulp := ulp_distance_f64(trans_out, base_out, mode)!
+						rep = CompareReport{
+							passed:    true
+							reason:    .none_ok
+							actual:    trans_out
+							reference: base_out
+							abs_err:   0.0
+							rel_err:   0.0
+							ulp:       ulp
+						}
+					} else if relation == .monotone_non_decreasing_strict {
+						tmp := compare(trans_out, base_out, tol_exact(), mode)!
+						rep = CompareReport{
+							passed:    false
+							reason:    .order_violated
+							actual:    trans_out
+							reference: base_out
+							abs_err:   tmp.abs_err
+							rel_err:   tmp.rel_err
+							ulp:       tmp.ulp
+						}
+					} else {
+						tmp := compare(trans_out, base_out, tol, mode)!
+						rep = CompareReport{
+							passed:    tmp.passed
+							reason:    if tmp.passed { .none_ok } else { .order_violated }
+							actual:    trans_out
+							reference: base_out
+							abs_err:   tmp.abs_err
+							rel_err:   tmp.rel_err
+							ulp:       tmp.ulp
+						}
 					}
 				}
 			}

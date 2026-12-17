@@ -28,6 +28,10 @@ const case_frame_header_len = 52
 const case_frame_crc_len = 4
 const case_frame_min_len = 56
 const case_frame_version = u16(1)
+// Kept strictly below V 0.5.3's max_i32 array.slice sentinel even after adding
+// case_frame_header_len + case_frame_crc_len so full encoded frame lengths and
+// caller dst[..written] slices never hit max_i32.
+const max_safe_input_bytes = int(max_i32) - case_frame_min_len - 1
 
 pub enum TargetStatus {
 	unset
@@ -67,7 +71,7 @@ pub struct Target {
 // new_target validates cfg and constructs a pure-value Target handle.
 pub fn new_target(cfg TargetConfig) !Target {
 	if cfg.target_id == 0 || cfg.target_version == 0 || cfg.max_input_bytes <= 0
-		|| u64(cfg.max_input_bytes) > u64(max_u32) || cfg.func == unsafe { nil } {
+		|| cfg.max_input_bytes > max_safe_input_bytes || cfg.func == unsafe { nil } {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid target configuration')
 	}
 	return Target{
@@ -83,7 +87,7 @@ pub fn new_target(cfg TargetConfig) !Target {
 // is_valid reports whether t is initialized with valid target metadata and callback.
 pub fn (t Target) is_valid() bool {
 	return t.initialized && t.id != 0 && t.ver != 0 && t.max_bytes > 0
-		&& u64(t.max_bytes) <= u64(max_u32) && t.func != unsafe { nil }
+		&& t.max_bytes <= max_safe_input_bytes && t.func != unsafe { nil }
 }
 
 // target_id returns the target identifier bound to t.
@@ -213,8 +217,8 @@ pub fn new_case(input []u8, max_input_bytes int, seed check.Seed, target_id u64,
 	if i64(crash_error_code) < i64(min_i32) || i64(crash_error_code) > i64(max_i32) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'crash_error_code out of i32 range')
 	}
-	if u64(input.len) > u64(max_u32) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds u32 length limit')
+	if input.len > max_safe_input_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds max safe input length')
 	}
 	if input.len > max_input_bytes {
 		return errors.new_literal(err_input_too_large, .limit_exceeded, 'case input exceeds max_input_bytes')
@@ -352,6 +356,12 @@ fn outcome_matches_crash(outcome TargetOutcome, expected_code int, policy CrashM
 fn copy_slice_into(mut dst []u8, dst_off int, src []u8) {
 	for i := 0; i < src.len; i++ {
 		dst[dst_off + i] = src[i]
+	}
+}
+
+fn copy_range_into(mut dst []u8, dst_off int, src []u8, src_off int, count int) {
+	for i := 0; i < count; i++ {
+		dst[dst_off + i] = src[src_off + i]
 	}
 }
 
@@ -593,8 +603,8 @@ pub fn (c &Case) encoded_size() !int {
 	if !c.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized case')
 	}
-	if u64(c.data.len) > u64(max_u32) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds u32 length limit')
+	if c.data.len > max_safe_input_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds max safe input length')
 	}
 	total_u64 := u64(case_frame_header_len) + u64(c.data.len) + u64(case_frame_crc_len)
 	if total_u64 > u64(max_int) {
@@ -611,8 +621,8 @@ pub fn (c &Case) encode_into(mut dst []u8) !int {
 	if i64(c.crash_code) < i64(min_i32) || i64(c.crash_code) > i64(max_i32) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'crash_error_code out of i32 range')
 	}
-	if u64(c.data.len) > u64(max_u32) {
-		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds u32 length limit')
+	if c.data.len > max_safe_input_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'case input exceeds max safe input length')
 	}
 	need := c.encoded_size()!
 	if dst.len < need {
@@ -671,6 +681,9 @@ pub fn decode_case(src []u8, max_input_bytes int) !Case {
 	expected_total := u64(case_frame_header_len) + u64(payload_len) + u64(case_frame_crc_len)
 	if expected_total != u64(src.len) {
 		return errors.new_literal(err_corrupt_case, .corrupt, 'case frame length mismatch')
+	}
+	if u64(payload_len) > u64(max_safe_input_bytes) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'decoded case exceeds max safe input length')
 	}
 	if u64(payload_len) > u64(max_input_bytes) {
 		return errors.new_literal(err_input_too_large, .limit_exceeded, 'decoded case exceeds max_input_bytes')
@@ -731,7 +744,7 @@ mut:
 // new_corpus constructs a target-bound, pre-allocated Corpus.
 pub fn new_corpus(cfg CorpusConfig) !Corpus {
 	if cfg.target_id == 0 || cfg.target_version == 0 || cfg.max_entries <= 0
-		|| cfg.max_input_bytes <= 0 || u64(cfg.max_input_bytes) > u64(max_u32)
+		|| cfg.max_input_bytes <= 0 || cfg.max_input_bytes > max_safe_input_bytes
 		|| cfg.max_total_bytes < cfg.max_input_bytes || cfg.dedup_policy == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid corpus configuration')
 	}
@@ -965,7 +978,8 @@ mut:
 
 // new_mutator constructs a deterministic zero-allocation byte Mutator.
 pub fn new_mutator(cfg MutatorConfig) !Mutator {
-	if !cfg.seed.is_valid() || cfg.max_input_bytes <= 0 || cfg.max_mutations_per_step <= 0 {
+	if !cfg.seed.is_valid() || cfg.max_input_bytes <= 0
+		|| cfg.max_input_bytes > max_safe_input_bytes || cfg.max_mutations_per_step <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid mutator configuration')
 	}
 	rng := cfg.seed.rng()!
@@ -980,7 +994,12 @@ pub fn new_mutator(cfg MutatorConfig) !Mutator {
 // is_valid reports whether m is initialized.
 pub fn (m Mutator) is_valid() bool {
 	return m.initialized && m.rng.is_valid() && m.max_input_bytes > 0
-		&& m.max_mutations_per_step > 0
+		&& m.max_input_bytes <= max_safe_input_bytes && m.max_mutations_per_step > 0
+}
+
+struct InsertStepResult {
+	out_len int
+	op      MutationOp
 }
 
 fn (mut m Mutator) op_byte_flip(mut dst []u8, cur_len int) ! {
@@ -992,10 +1011,13 @@ fn (mut m Mutator) op_byte_flip(mut dst []u8, cur_len int) ! {
 	dst[pos] ^= delta
 }
 
-fn (mut m Mutator) op_insert_bytes(mut dst []u8, cur_len int) !int {
+fn (mut m Mutator) op_insert_bytes(mut dst []u8, cur_len int) !InsertStepResult {
 	if cur_len >= m.max_input_bytes {
 		m.op_byte_flip(mut dst, cur_len)!
-		return cur_len
+		return InsertStepResult{
+			out_len: cur_len
+			op:      .byte_flip
+		}
 	}
 	avail := m.max_input_bytes - cur_len
 	ins_max := if avail < 8 { avail } else { 8 }
@@ -1007,7 +1029,10 @@ fn (mut m Mutator) op_insert_bytes(mut dst []u8, cur_len int) !int {
 	for i := 0; i < ins_len; i++ {
 		dst[pos + i] = u8(m.rng.next_u64_bounded(256)!)
 	}
-	return cur_len + ins_len
+	return InsertStepResult{
+		out_len: cur_len + ins_len
+		op:      .insert_bytes
+	}
 }
 
 // next_into applies 1..max_mutations_per_step deterministic mutations from input into dst.
@@ -1041,8 +1066,9 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					dst[pos] ^= bit
 					last_op = .bit_flip
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 			1 {
@@ -1050,8 +1076,9 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					m.op_byte_flip(mut dst, cur_len)!
 					last_op = .byte_flip
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 			2 {
@@ -1070,13 +1097,15 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					dst[pos] = interesting_u8[int(m.rng.next_u64_bounded(5)!)]
 					last_op = .interesting_int
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 			3 {
-				cur_len = m.op_insert_bytes(mut dst, cur_len)!
-				last_op = .insert_bytes
+				ins := m.op_insert_bytes(mut dst, cur_len)!
+				cur_len = ins.out_len
+				last_op = ins.op
 			}
 			4 {
 				if cur_len > 0 {
@@ -1089,8 +1118,9 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					cur_len -= del_len
 					last_op = .delete_bytes
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 			5 {
@@ -1100,7 +1130,7 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					max_copy := if avail < cur_len { avail } else { cur_len }
 					copy_len := 1 + int(m.rng.next_u64_bounded(u64(max_copy))!)
 					dst_pos := int(m.rng.next_u64_bounded(u64(cur_len - copy_len + 1))!)
-					copy_slice_into(mut dst, dst_pos, splice[src_pos..src_pos + copy_len])
+					copy_range_into(mut dst, dst_pos, splice, src_pos, copy_len)
 					last_op = .overwrite_splice
 				} else if splice.len > 0 {
 					max_copy := if splice.len < m.max_input_bytes {
@@ -1109,15 +1139,16 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 						m.max_input_bytes
 					}
 					copy_len := 1 + int(m.rng.next_u64_bounded(u64(max_copy))!)
-					copy_slice_into(mut dst, 0, splice[..copy_len])
+					copy_range_into(mut dst, 0, splice, 0, copy_len)
 					cur_len = copy_len
 					last_op = .overwrite_splice
 				} else if cur_len > 0 {
 					m.op_byte_flip(mut dst, cur_len)!
 					last_op = .byte_flip
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 			else {
@@ -1125,25 +1156,25 @@ pub fn (mut m Mutator) next_into(input []u8, splice []u8, mut dst []u8) !Mutatio
 					half := cur_len / 2
 					max_chunk := if half < 8 { half } else { 8 }
 					chunk_len := 1 + int(m.rng.next_u64_bounded(u64(max_chunk))!)
-					p1 := int(m.rng.next_u64_bounded(u64(cur_len - chunk_len + 1))!)
-					p2 := int(m.rng.next_u64_bounded(u64(cur_len - chunk_len + 1))!)
-					mut tmp1 := [8]u8{}
-					mut tmp2 := [8]u8{}
+					// Choose two strictly disjoint chunks [p1, p1 + chunk_len) and [p2, p2 + chunk_len).
+					slack := cur_len - 2 * chunk_len
+					r1 := int(m.rng.next_u64_bounded(u64(slack + 1))!)
+					r2 := int(m.rng.next_u64_bounded(u64(slack + 1))!)
+					p1 := if r1 <= r2 { r1 } else { r2 }
+					p2 := (if r1 <= r2 { r2 } else { r1 }) + chunk_len
 					for i := 0; i < chunk_len; i++ {
-						tmp1[i] = dst[p1 + i]
-						tmp2[i] = dst[p2 + i]
-					}
-					for i := 0; i < chunk_len; i++ {
-						dst[p1 + i] = tmp2[i]
-						dst[p2 + i] = tmp1[i]
+						tmp := dst[p1 + i]
+						dst[p1 + i] = dst[p2 + i]
+						dst[p2 + i] = tmp
 					}
 					last_op = .swap_chunk
 				} else if cur_len > 0 {
 					m.op_byte_flip(mut dst, cur_len)!
 					last_op = .byte_flip
 				} else {
-					cur_len = m.op_insert_bytes(mut dst, cur_len)!
-					last_op = .insert_bytes
+					ins := m.op_insert_bytes(mut dst, cur_len)!
+					cur_len = ins.out_len
+					last_op = ins.op
 				}
 			}
 		}

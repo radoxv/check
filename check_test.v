@@ -2872,3 +2872,112 @@ fn test_ddmin_exact_cache_forced_hash_collision() {
 	assert hit_ia && mi_a && ci_a == 202
 	assert hit_ib2 && !mi_b && ci_b == 0
 }
+
+fn gen_const_100(mut _ random.Rng, _ int, _ voidptr) !i64 {
+	return i64(100)
+}
+
+fn prop_two_failure_codes(v i64, _ voidptr) Verdict {
+	if v >= 50 {
+		return verdict_fail(100)
+	}
+	if v >= 10 {
+		return verdict_fail(200)
+	}
+	return verdict_pass()
+}
+
+fn test_run_property_and_model_any_fail_updates_failure_code() {
+	seed := new_seed(17, 3, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	gen := new_gen[i64](gen_const_100, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	sh := new_shrinker[i64](shrink_i64_zero, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	mut rep_same := run_property[i64](PropertyConfig{
+		seed:                seed
+		cases:               1
+		max_discards:        0
+		min_size:            0
+		max_size:            1
+		shrink_policy:       .enabled
+		shrink_match:        .same_failure_code
+		max_shrink_steps:    64
+		max_shrink_attempts: 256
+		value_lifetime:      .value_pod
+	}, gen, prop_two_failure_codes, sh, unsafe { nil }, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_same.destroy()
+	}
+	assert rep_same.status == .falsified
+	assert rep_same.counterexample == 50
+	assert rep_same.failure_code == 100
+	assert prop_two_failure_codes(rep_same.counterexample, unsafe { nil }).failure_code == rep_same.failure_code
+
+	mut rep_any := run_property[i64](PropertyConfig{
+		seed:                seed
+		cases:               1
+		max_discards:        0
+		min_size:            0
+		max_size:            1
+		shrink_policy:       .enabled
+		shrink_match:        .any_fail
+		max_shrink_steps:    64
+		max_shrink_attempts: 256
+		value_lifetime:      .value_pod
+	}, gen, prop_two_failure_codes, sh, unsafe { nil }, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_any.destroy()
+	}
+	assert rep_any.status == .falsified
+	assert rep_any.counterexample == 10
+	assert prop_two_failure_codes(rep_any.counterexample, unsafe { nil }).failure_code == 200
+	assert rep_any.failure_code == 200
+}
+
+fn test_run_model_any_fail_updates_failure_code() {
+	seed := new_seed(17, 3, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut mrep_any := run_model[TwoBugModelState, TwoBugModelState, u8](ModelConfig{
+		seed:                seed
+		restarts:            1
+		steps_per_run:       3
+		min_accepted_steps:  1
+		shrink_policy:       .enabled
+		shrink_match:        .any_fail
+		max_shrink_steps:    16
+		max_shrink_attempts: 64
+	}, two_bug_init, two_bug_gen, two_bug_step, two_bug_destroy, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		mrep_any.destroy()
+	}
+	assert mrep_any.status == .falsified
+	assert mrep_any.shrunk_cmd_len == 1
+	assert mrep_any.failing_commands[0] == u8(1)
+	assert mrep_any.failure_code == 200
+}

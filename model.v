@@ -111,7 +111,13 @@ fn validate_model_config[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], ge
 	}
 }
 
-fn replay_model_seq[M, S, C](run_seed Seed, seq []C, match_policy ShrinkMatchPolicy, target_code int, init_fn ModelInitFn[M, S], step_fn ModelStepFn[M, S, C], destroy_fn ModelDestroyFn[M, S], user_data voidptr) !(bool, int) {
+struct ModelReplayOutcome {
+	matched       bool
+	mismatch_step int
+	failure_code  int
+}
+
+fn replay_model_seq[M, S, C](run_seed Seed, seq []C, match_policy ShrinkMatchPolicy, target_code int, init_fn ModelInitFn[M, S], step_fn ModelStepFn[M, S, C], destroy_fn ModelDestroyFn[M, S], user_data voidptr) !ModelReplayOutcome {
 	mut m := unsafe { &M(malloc(int(sizeof(M)))) }
 	mut s := unsafe { &S(malloc(int(sizeof(S)))) }
 	defer {
@@ -136,15 +142,23 @@ fn replay_model_seq[M, S, C](run_seed Seed, seq []C, match_policy ShrinkMatchPol
 				matches := match_policy == .any_fail || res.failure_code == target_code
 				destroy_fn(mut m, mut s, user_data)
 				if matches {
-					return true, i
+					return ModelReplayOutcome{
+						matched:       true
+						mismatch_step: i
+						failure_code:  res.failure_code
+					}
 				}
-				return false, -1
+				return ModelReplayOutcome{
+					mismatch_step: -1
+				}
 			}
 			else {}
 		}
 	}
 	destroy_fn(mut m, mut s, user_data)
-	return false, -1
+	return ModelReplayOutcome{
+		mismatch_step: -1
+	}
 }
 
 // run_model executes stateful model-based testing with restarts and command-sequence shrinking.
@@ -221,6 +235,7 @@ pub fn run_model[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], gen_fn Mod
 				best << cmds[i]
 			}
 			mut best_mismatch_step := mismatch_idx
+			mut best_code := mismatch_code
 			mut shrink_steps := 0
 			mut shrink_attempts := 0
 			mut budget_exhausted := false
@@ -259,14 +274,15 @@ pub fn run_model[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], gen_fn Mod
 							trial << best[k]
 						}
 						shrink_attempts++
-						hit, m_step := replay_model_seq(run_seed, trial, cfg.shrink_match,
-							mismatch_code, init_fn, step_fn, destroy_fn, user_data)!
-						if hit {
+						rep := replay_model_seq(run_seed, trial, cfg.shrink_match, mismatch_code,
+							init_fn, step_fn, destroy_fn, user_data)!
+						if rep.matched {
 							best.clear()
-							for k in 0 .. (m_step + 1) {
+							for k in 0 .. (rep.mismatch_step + 1) {
 								best << trial[k]
 							}
-							best_mismatch_step = m_step
+							best_mismatch_step = rep.mismatch_step
+							best_code = rep.failure_code
 							shrink_steps++
 							improved = true
 							break
@@ -301,7 +317,7 @@ pub fn run_model[M, S, C](cfg ModelConfig, init_fn ModelInitFn[M, S], gen_fn Mod
 				shrink_steps:            shrink_steps
 				shrink_attempts:         shrink_attempts
 				shrink_budget_exhausted: budget_exhausted
-				failure_code:            mismatch_code
+				failure_code:            best_code
 				failing_commands:        best
 			}
 		}
