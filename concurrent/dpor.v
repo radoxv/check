@@ -576,6 +576,20 @@ fn advance_dpor_clock(mut mclk clock.ManualClock, advance_ns u64) !u64 {
 	return mclk.monotonic_now_ns()
 }
 
+fn dpor_sat_mul_u64(a u64, b u64) u64 {
+	if a != 0 && b > max_u64 / a {
+		return max_u64
+	}
+	return a * b
+}
+
+fn dpor_sat_add_u64(a u64, b u64) u64 {
+	if a > max_u64 - b {
+		return max_u64
+	}
+	return a + b
+}
+
 // explore_dpor systematically explores interleavings of a deterministic cooperative actor model
 // using either exhaustive search (.exhaustive_none) or Source-DPOR + Sleep Sets (.dpor_sleep_sets)
 // over explicit ResourceAccess / StepEffect declarations.
@@ -598,7 +612,8 @@ pub fn explore_dpor(cfg DporConfig, reset_fn ResetStateFn, probe_fn DporProbeFn,
 	max_steps := cfg.max_steps
 	use_dpor := cfg.reduction == .dpor_sleep_sets
 	// Defensive sleep-pruned cap prevents unbounded spin under adversarial callbacks while staying huge for valid models.
-	max_sleep_pruned := u64(cfg.max_schedules) * u64(actor_count) * u64(max_steps) + u64(64)
+	max_sleep_pruned := dpor_sat_add_u64(dpor_sat_mul_u64(dpor_sat_mul_u64(u64(cfg.max_schedules),
+		u64(actor_count)), u64(max_steps)), u64(64))
 
 	// Construct the fallible clock BEFORE allocating workspace arrays so any error leaks 0 bytes.
 	clk_val := clock.new_manual_clock(cfg.initial_wall, cfg.initial_mono_ns)!

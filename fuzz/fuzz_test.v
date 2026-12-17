@@ -1136,3 +1136,105 @@ fn test_case_minimize_scattered_multi_token_and_non_monotonic() {
 	assert stats_nm.minimized_len == 1
 	assert min_nm.bytes()[0] == u8(`A`)
 }
+
+fn test_max_input_bytes_below_v_slice_sentinel() {
+	s := make_seed()
+	// V 0.5.3 array.slice treats end == max_i32 as a sentinel for a.len;
+	// payload lengths where full encoded frame (header + payload + crc) >= max_i32 must fail closed.
+	bad_limit := int(max_i32) - case_frame_min_len
+	if _ := new_target(TargetConfig{
+		target_id:       1
+		target_version:  1
+		max_input_bytes: bad_limit
+		func:            target_ok
+	}) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut bad_corp := new_corpus(CorpusConfig{
+		target_id:       1
+		target_version:  1
+		max_entries:     2
+		max_input_bytes: bad_limit
+		max_total_bytes: bad_limit
+		dedup_policy:    .by_content
+	}) {
+		bad_corp.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := new_mutator(MutatorConfig{
+		seed:                   s
+		max_input_bytes:        bad_limit
+		max_mutations_per_step: 1
+	}) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	// Exact upper bound leaves full encoded frame length strictly below max_i32.
+	exact_limit := int(max_i32) - case_frame_min_len - 1
+	assert exact_limit + case_frame_min_len < int(max_i32)
+	t_ok := new_target(TargetConfig{
+		target_id:       1
+		target_version:  1
+		max_input_bytes: exact_limit
+		func:            target_ok
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert t_ok.is_valid() && t_ok.max_input_bytes() == exact_limit
+}
+
+fn test_mutator_swap_chunk_preserves_multiset_and_full_insert_reports_byte_flip() {
+	mut inp := []u8{len: 4}
+	inp[0] = 0
+	inp[1] = 1
+	inp[2] = 2
+	inp[3] = 3
+	mut dst := []u8{len: 4}
+	defer {
+		unsafe {
+			inp.free()
+			dst.free()
+		}
+	}
+
+	mut saw_swap := false
+	mut saw_full_flip := false
+	for sv := u64(1); sv <= 512; sv++ {
+		s := check.seed_from_u64(sv, .xoshiro256ss_v1) or { panic('seed') }
+		mut m := new_mutator(MutatorConfig{
+			seed:                   s
+			max_input_bytes:        4
+			max_mutations_per_step: 1
+		}) or { panic('mutator') }
+		res := m.next_into(inp, []u8{}, mut dst) or { panic('next_into') }
+		if res.last_op == .swap_chunk {
+			saw_swap = true
+			assert res.out_len == 4
+			mut counts := [4]int{}
+			for i := 0; i < 4; i++ {
+				assert dst[i] < 4
+				counts[dst[i]]++
+			}
+			for v := 0; v < 4; v++ {
+				assert counts[v] == 1
+			}
+		}
+		// Full-buffer input cannot insert bytes; fallback must not claim .insert_bytes.
+		assert res.last_op != .insert_bytes
+		if res.last_op == .byte_flip {
+			saw_full_flip = true
+		}
+	}
+	assert saw_swap
+	assert saw_full_flip
+}

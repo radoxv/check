@@ -74,8 +74,9 @@ pub fn (t Target) target_version() u32
 pub fn (t Target) max_input_bytes() int
 ```
 
-- Requires `target_id != 0`, `target_version != 0`, `max_input_bytes > 0`, and
-  non-nil `func`.
+- Requires `target_id != 0`, `target_version != 0`, `0 < max_input_bytes <= max_i32 - 57`
+  (kept strictly below V 0.5.3's `max_i32` slice sentinel even after adding the
+  56-byte frame overhead), and non-nil `func`.
 - Returning `TargetOutcome{ status: .unset }` from `TargetFn` ALWAYS fails
   closed with `err_invalid_input` (`40103`) across `Case.replay`,
   `Case.minimize`, and `fuzz.run` (distinct from `.invalid_rejected`).
@@ -135,6 +136,14 @@ pub fn decode_case(src []u8, max_input_bytes int) !Case
 pub fn (mut c Case) destroy()
 ```
 
+- **Payload upper bound:** `new_case`, `encoded_size`, `encode_into`, and
+  `decode_case` reject actual payloads larger than `max_i32 - 57`
+  (`2,147,483,590` bytes, `err_limit_exceeded`) so full encoded frames remain
+  strictly below V 0.5.3's `max_i32` `array.slice` sentinel (`max_i32 - 1` max
+  frame length); caller-supplied positive `max_input_bytes` ceilings above that
+  cap are still accepted on `new_case` / `decode_case` when the actual payload
+  fits. `new_target`, `new_corpus`, and `new_mutator` enforce `0 <
+  max_input_bytes <= max_i32 - 57` on configuration (`err_invalid_config`).
 - **Version-checked replay:** `Case.replay(target)` fails closed with
   `err_target_version_mismatch` if `c.target_id != target.target_id` or
   `c.target_version != target.target_version`, and with `err_input_too_large`
@@ -197,7 +206,8 @@ pub fn (mut c Corpus) destroy()
 ```
 
 - Bound to `(target_id, target_version)`, preventing cross-target dedup
-  collisions.
+  collisions. `new_corpus` enforces `0 < max_input_bytes <= max_i32 - 57`
+  (`err_invalid_config`).
 - Deduplication checks happen **before** capacity rejection: adding an already
   present duplicate to a full corpus returns `(false, no error)` cleanly
   without mutating state; adding a novel entry past `max_entries` fails closed
@@ -282,6 +292,9 @@ pub fn (mut r FuzzReport) destroy()
 pub fn run(target Target, mut corpus Corpus, cfg RunConfig) !FuzzReport
 ```
 
+- `new_mutator` enforces `0 < max_input_bytes <= max_i32 - 57`
+  (`err_invalid_config`), and `Mutator.next_into` copies splice ranges by index
+  without constructing subslices on `splice`.
 - `fuzz.run` verifies upfront that `corpus.target_id() == target.target_id()`,
   `corpus.target_version() == target.target_version()`,
   `corpus.max_input_bytes() <= target.max_input_bytes()`, and `corpus.len() > 0`.

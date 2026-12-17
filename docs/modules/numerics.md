@@ -298,22 +298,35 @@ pub:
 pub fn check_metamorphic_f64(inputs []f64, transform ScalarOracleFn, eval ScalarOracleFn, relation MetamorphicRelation, tol Tolerance, mode NumericMode, user_data voidptr) !MetamorphicReport
 ```
 
-- **Overflow-safe single-pass scaled aggregates:** `compare_slices` and
+- **Overflow-safe single-pass exact aggregates:** `compare_slices` and
   `compare_with_oracle` evaluate each input in a single pass (invoking
-  `actual_fn` and `oracle.eval_fn` exactly once per input) and feed each
-  normalized `CompareReport.abs_err` directly into an online dynamically-rescaled
-  Neumaier accumulator (0 heap allocations). Extreme finite pairs like
-  `[0.0, 1e308]` yield `mean_abs_err == 5e307` and
-  `rms_err ≈ 7.071067811865476e307` without squaring overflow, and FTZ
-  aggregates agree exactly with normalized scalar errors.
+  `actual_fn` and `oracle.eval_fn` exactly once per input) and accumulate
+  finite FTZ-normalized `|a - r|` and `(a - r)^2` directly into fixed-width
+  stack Kulisch integer superaccumulators (`[36]u64` in units of `2^-1074` and
+  `[70]u64` in units of `2^-2148`, 0 heap allocations) finalized by exact
+  binary search over the 63-bit IEEE-754 binary64 lattice. Both `mean_abs_err`
+  and `rms_err` are **order-independent and 0-ULP correctly rounded**
+  (round-to-nearest ties-to-even) across the entire finite binary64 domain —
+  including extreme opposite-sign pairs whose raw subtraction overflows `f64`
+  (e.g. `[1e308, 0, 0, 0]` vs `[-1e308, 0, 0, 0]` yielding `mean_abs_err ==
+  5e307` and `rms_err == 1e308`, while per-element `CompareReport.abs_err` and
+  `ErrorReport.max_abs_err` still saturate to `+Inf`, signaled by
+  `overflowed_abs_err_count`), exact `DBL_MAX` / `+Inf` overflow-midpoint
+  classification (`T_ovf = (1 - 2^-54) * 2^1024`; finite slices whose true
+  aggregate reaches `>= T_ovf`, such as a single `[DBL_MAX]` vs `[-DBL_MAX]`
+  pair, round to `+Inf`), subnormal midpoints, and FTZ normalization.
 - **Metamorphic rules:**
   - Rejects empty `inputs` with `err_empty_input` (`40406`).
+  - Finite order comparisons under `.monotone_non_decreasing_strict` and
+    `.monotone_non_decreasing_tol` evaluate outputs after applying
+    `mode.subnormal_policy` (`flush_to_zero` flushes subnormals to signed zero
+    before testing `transformed_eff >= base_eff`).
   - `.monotone_non_decreasing_strict` requires `tol.rule == .exact_bits`
     (no hidden slack!), fails on `NaN` with `.nan_mismatch` (or
     `err_non_finite_rejected` under `.reject`), and fails whenever
-    `transformed_out < base_out` with `.order_violated`.
+    `transformed_eff < base_eff` with `.order_violated`.
   - `.monotone_non_decreasing_tol` explicitly opts into tolerance slack when
-    `transformed_out < base_out` (passes only if `compare(transformed_out,
+    `transformed_eff < base_eff` (passes only if `compare(transformed_out,
     base_out, tol, mode)` passes; `NaN` never satisfies an order).
 
 ## Epistemic Limits

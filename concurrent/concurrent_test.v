@@ -2221,3 +2221,147 @@ fn test_dpor_deadlock_at_max_steps_replay_and_tampering_and_failure_paths() {
 		errors.destroy_error(err)
 	}
 }
+
+fn dpor_sleep_prune_step(actor_id int, actor_step int, _ &clock.ManualClock, _ voidptr) DporStepResult {
+	// 100% sound 4-actor model with accurately declared unconditional accesses triggering sleep-set pruning:
+	// A0: W(1); A1: R(1) -> W(2); A2: R(1) -> W(2); A3: W(2).
+	match actor_id {
+		0 {
+			return dpor_step_access(.completed, 1, .write)
+		}
+		1, 2 {
+			if actor_step == 0 {
+				return dpor_step_access(.yielded, 1, .read)
+			}
+			return dpor_step_access(.completed, 2, .write)
+		}
+		else {
+			return dpor_step_access(.completed, 2, .write)
+		}
+	}
+}
+
+fn test_dpor_max_schedules_near_max_int_no_sleep_cap_overflow() {
+	// Width-independent direct boundary checks for saturating u64 helpers.
+	assert dpor_sat_mul_u64(0, max_u64) == 0
+	assert dpor_sat_mul_u64(max_u64, 0) == 0
+	assert dpor_sat_mul_u64(max_u64, 1) == max_u64
+	assert dpor_sat_mul_u64(max_u64, 2) == max_u64
+	assert dpor_sat_mul_u64(u64(1) << 32, u64(1) << 32) == max_u64
+	assert dpor_sat_mul_u64(u64(1) << 32, (u64(1) << 32) - 1) == max_u64 - (u64(1) << 32) + 1
+	assert dpor_sat_add_u64(max_u64 - 64, 64) == max_u64
+	assert dpor_sat_add_u64(max_u64 - 63, 64) == max_u64
+	assert dpor_sat_add_u64(max_u64, 1) == max_u64
+	assert dpor_sat_add_u64(100, 64) == 164
+
+	wall := clock.parse('2026-01-01T00:00:00Z') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	seed := check.seed_from_u64(404, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut em := DporEdgeModel{}
+	mut ref_rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     4
+		max_steps:       16
+		max_schedules:   1024
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_always_enabled, dpor_sleep_prune_step, unsafe { nil }, unsafe { nil },
+		voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		ref_rep.destroy()
+	}
+	assert ref_rep.status == .completed_all && ref_rep.passed && !ref_rep.budget_exhausted
+	assert ref_rep.sleep_pruned > 0
+
+	// u64(max_int) * u64(4) * u64(16) + u64(64) wraps modulo 2^64 to 0 without saturating arithmetic.
+	mut rep := explore_dpor(DporConfig{
+		seed:            seed
+		actor_count:     4
+		max_steps:       16
+		max_schedules:   max_int
+		reduction:       .dpor_sleep_sets
+		stop_policy:     .explore_all
+		initial_wall:    wall
+		initial_mono_ns: 0
+	}, dpor_edge_reset, dpor_always_enabled, dpor_sleep_prune_step, unsafe { nil }, unsafe { nil },
+		voidptr(&em)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep.destroy()
+	}
+	assert rep.status == .completed_all
+	assert rep.passed
+	assert !rep.budget_exhausted
+	assert rep.schedules_run == ref_rep.schedules_run
+	assert rep.sleep_pruned == ref_rep.sleep_pruned
+}
+
+fn stress_worker_returns_canceled_err(mut _ bctx.Context, _ int, _ int, mut _ random.Rng, mut _ History[int, int], _ voidptr) ! {
+	return errors.new_literal(12345, .canceled, 'worker returned canceled error')
+}
+
+fn test_run_stress_worker_canceled_error_fails_closed() {
+	seed := check.seed_from_u64(505, .xoshiro256ss_v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut bg := bctx.background()
+	mut ctx, mut cancel := bctx.with_cancel(mut bg, bctx.ContextOptions{
+		max_callbacks: 8
+		max_children:  4
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		cancel.close()
+		ctx.destroy()
+	}
+
+	if mut h := run_stress[int, int](mut ctx, StressConfig{
+		seed:           seed
+		worker_count:   1
+		ops_per_worker: 2
+		max_callbacks:  4
+		max_children:   2
+	}, stress_worker_returns_canceled_err, unsafe { nil }) {
+		h.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_stress_failed
+		errors.destroy_error(err)
+	}
+
+	// Multi-worker case under TSan: canceled workers on an active parent still fail closed with 0 leaks.
+	if mut h2 := run_stress[int, int](mut ctx, StressConfig{
+		seed:           seed
+		worker_count:   3
+		ops_per_worker: 2
+		max_callbacks:  8
+		max_children:   4
+	}, stress_worker_returns_canceled_err, unsafe { nil }) {
+		h2.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_stress_failed
+		errors.destroy_error(err)
+	}
+}

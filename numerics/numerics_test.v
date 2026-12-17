@@ -733,3 +733,450 @@ fn test_abs_or_rel_disjunction_and_rel_scale_distinction() {
 	assert c_max.passed
 	assert !c_ref.passed
 }
+
+fn eval_subnormal_drop_to_zero(x f64, _ voidptr) !f64 {
+	if x <= 1.0 {
+		return math.f64_from_bits(u64(1))
+	}
+	return 0.0
+}
+
+fn eval_zero_drop_to_neg_subnormal(x f64, _ voidptr) !f64 {
+	if x <= 1.0 {
+		return 0.0
+	}
+	return math.f64_from_bits(u64(0x8000_0000_0000_0001))
+}
+
+fn test_metamorphic_monotone_respects_subnormal_ftz() {
+	ftz_mode := NumericMode{
+		nan_policy:       .never_equal
+		inf_policy:       .exact_signed_inf
+		signed_zero:      .ignore_sign
+		subnormal_policy: .flush_to_zero
+	}
+	ieee_mode := strict_ieee_mode()
+	mut inp := [1.0]
+	defer {
+		unsafe { inp.free() }
+	}
+
+	// Under .ieee_exact, +min_subnormal -> 0.0 is a strict order decrease.
+	m_ieee := check_metamorphic_f64(inp, transform_add_one, eval_subnormal_drop_to_zero,
+		.monotone_non_decreasing_strict, tol_exact(), ieee_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !m_ieee.passed
+	assert m_ieee.worst_reason == .order_violated
+
+	// Under .flush_to_zero, +min_subnormal flushes to +0.0, so 0.0 >= 0.0 must pass.
+	m_ftz := check_metamorphic_f64(inp, transform_add_one, eval_subnormal_drop_to_zero,
+		.monotone_non_decreasing_strict, tol_exact(), ftz_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert m_ftz.passed
+	assert m_ftz.worst_reason == .none_ok
+
+	// Under .flush_to_zero + .ignore_sign, 0.0 -> -min_subnormal flushes to -0.0 >= 0.0 and must pass.
+	m_ftz_neg := check_metamorphic_f64(inp, transform_add_one, eval_zero_drop_to_neg_subnormal,
+		.monotone_non_decreasing_strict, tol_exact(), ftz_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert m_ftz_neg.passed
+	assert m_ftz_neg.worst_reason == .none_ok
+
+	// Normal values (2.0 -> 1.0) still violate strict monotonicity under .flush_to_zero.
+	m_ftz_real_drop := check_metamorphic_f64(inp, transform_add_one, eval_drop_from_two_to_one,
+		.monotone_non_decreasing_strict, tol_exact(), ftz_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !m_ftz_real_drop.passed
+	assert m_ftz_real_drop.worst_reason == .order_violated
+
+	// .monotone_non_decreasing_tol under FTZ + strict_sign, tolerated decrease, and exceeded tolerance.
+	ftz_strict_zero := NumericMode{
+		nan_policy:       .never_equal
+		inf_policy:       .exact_signed_inf
+		signed_zero:      .strict_sign
+		subnormal_policy: .flush_to_zero
+	}
+	m_tol_ftz := check_metamorphic_f64(inp, transform_add_one, eval_zero_drop_to_neg_subnormal,
+		.monotone_non_decreasing_tol, tol_exact(), ftz_strict_zero, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert m_tol_ftz.passed
+	assert m_tol_ftz.worst_reason == .none_ok
+
+	t_half := tol_abs(0.5) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	t_one := tol_abs(1.0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	m_tol_ok := check_metamorphic_f64(inp, transform_add_one, eval_drop_from_two_to_one,
+		.monotone_non_decreasing_tol, t_one, ftz_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert m_tol_ok.passed
+	m_tol_fail := check_metamorphic_f64(inp, transform_add_one, eval_drop_from_two_to_one,
+		.monotone_non_decreasing_tol, t_half, ftz_mode, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !m_tol_fail.passed
+	assert m_tol_fail.worst_reason == .order_violated
+}
+
+fn oracle_negate_x(x f64, _ voidptr) !f64 {
+	return -x
+}
+
+fn test_compare_slices_and_oracle_overflowed_finite_diff_aggregates() {
+	mode := strict_ieee_mode()
+	tol := tol_abs(1.0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	b_act := new_backend_label('act') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	b_ref := new_backend_label('ref') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut a := [1.0e308, 0.0, 0.0, 0.0]
+	mut r := [-1.0e308, 0.0, 0.0, 0.0]
+	defer {
+		unsafe {
+			a.free()
+			r.free()
+		}
+	}
+	rep := compare_slices(a, r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !rep.passed
+	assert rep.overflowed_abs_err_count == 1
+	mean_ulp := ulp_distance_f64(rep.mean_abs_err, 5.0e307, mode) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	rms_ulp := ulp_distance_f64(rep.rms_err, 1.0e308, mode) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert mean_ulp.valid && mean_ulp.distance == 0
+	assert rms_ulp.valid && rms_ulp.distance == 0
+
+	// Same finite-overflow aggregate fidelity via compare_with_oracle.
+	ora := new_oracle(b_ref, oracle_negate_x, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	orep := compare_with_oracle(a, oracle_identity, unsafe { nil }, b_act, ora, tol, mode) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !orep.passed
+	assert orep.overflowed_abs_err_count == 1
+	omean_ulp := ulp_distance_f64(orep.mean_abs_err, 5.0e307, mode) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	orms_ulp := ulp_distance_f64(orep.rms_err, 1.0e308, mode) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert omean_ulp.valid && omean_ulp.distance == 0
+	assert orms_ulp.valid && orms_ulp.distance == 0
+
+	// R2-01 Counterexample A: exact mean is DBL_MAX (0x7fefffffffffffff), must not overflow to +Inf.
+	mut ca_a := [math.f64_from_bits(u64(0x7fe8_0000_0000_0000)),
+		math.f64_from_bits(u64(0x7fdf_ffff_ffff_fffc))]
+	mut ca_r := [math.f64_from_bits(u64(0xffe8_0000_0000_0000)), 0.0]
+	defer {
+		unsafe {
+			ca_a.free()
+			ca_r.free()
+		}
+	}
+	rep_ca := compare_slices(ca_a, ca_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.is_finite(rep_ca.mean_abs_err)
+	assert math.f64_bits(rep_ca.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	// R2-01 Counterexample B: exact RMS rounds to DBL_MAX (0x7fefffffffffffff), must not overflow to +Inf.
+	mut cb_a := [math.f64_from_bits(u64(0x7fe0_0800_0000_0000)),
+		math.f64_from_bits(u64(0x7fef_eff7_fbfc_fd7b))]
+	mut cb_r := [math.f64_from_bits(u64(0xffe0_0800_0000_0000)), 0.0]
+	defer {
+		unsafe {
+			cb_a.free()
+			cb_r.free()
+		}
+	}
+	rep_cb := compare_slices(cb_a, cb_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.is_finite(rep_cb.rms_err)
+	assert math.f64_bits(rep_cb.rms_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	// Genuinely overflowing aggregates (> DBL_MAX) still saturate honestly to +Inf.
+	mut ov_a := [1.5e308]
+	mut ov_r := [-1.5e308]
+	defer {
+		unsafe {
+			ov_a.free()
+			ov_r.free()
+		}
+	}
+	rep_ov := compare_slices(ov_a, ov_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.is_inf(rep_ov.mean_abs_err, 1)
+	assert math.is_inf(rep_ov.rms_err, 1)
+
+	// R2-04: subnormal midpoint (7q + 5q) / 24 = q / 2 rounds to 0.0 under IEEE ties-to-even.
+	q := math.f64_from_bits(u64(1))
+	mut sub_a := []f64{len: 24, init: 0.0}
+	mut sub_r := []f64{len: 24, init: 0.0}
+	defer {
+		unsafe {
+			sub_a.free()
+			sub_r.free()
+		}
+	}
+	sub_a[0] = 7.0 * q
+	sub_a[1] = 5.0 * q
+	rep_sub := compare_slices(sub_a, sub_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_sub.mean_abs_err == 0.0
+
+	// R3-01: opposite-sign extreme pairs whose exact mean/RMS stay below T_ovf (DBL_MAX)
+	// and reverse pair whose exact mean/RMS cross T_ovf (+Inf).
+	mut r301_a := [math.f64_from_bits(u64(0x7fef_ffff_ffff_ffff)),
+		math.f64_from_bits(u64(0x7fef_ffff_ffff_fffb))]
+	mut r301_r := [math.f64_from_bits(u64(0xfcc0_0000_0000_0000)),
+		math.f64_from_bits(u64(0x7c70_0000_0000_0000))]
+	defer {
+		unsafe {
+			r301_a.free()
+			r301_r.free()
+		}
+	}
+	rep_r301 := compare_slices(r301_a, r301_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r301.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+	assert math.f64_bits(rep_r301.rms_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	mut r301b_a := [math.f64_from_bits(u64(0x7fef_ffff_ffff_ffff)),
+		math.f64_from_bits(u64(0x7fef_ffff_ffff_fffe))]
+	mut r301b_r := [math.f64_from_bits(u64(0xfcb0_0000_0000_0000)),
+		math.f64_from_bits(u64(0xfc80_0000_0000_0000))]
+	defer {
+		unsafe {
+			r301b_a.free()
+			r301b_r.free()
+		}
+	}
+	rep_r301b := compare_slices(r301b_a, r301b_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.is_inf(rep_r301b.mean_abs_err, 1)
+	assert math.is_inf(rep_r301b.rms_err, 1)
+
+	// R3-02: 8-element exact mean-square = (N^2 - N)*U^2 < (N - 1/2)^2*U^2 -> RMS rounds to DBL_MAX.
+	dbl_max := math.f64_from_bits(u64(0x7fef_ffff_ffff_ffff))
+	u971 := math.ldexp(1.0, 971)
+	ks := [f64(134217725), -134217725.0, 134217725.0, -134217725.0, 1183.0, -1183.0, 40115.0, -40115.0]!
+	mut r302_a := []f64{len: 8, init: dbl_max}
+	mut r302_r := []f64{len: 8}
+	for i := 0; i < 8; i++ {
+		r302_r[i] = -ks[i] * u971
+	}
+	defer {
+		unsafe {
+			r302_a.free()
+			r302_r.free()
+		}
+	}
+	rep_r302 := compare_slices(r302_a, r302_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r302.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+	assert math.f64_bits(rep_r302.rms_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	// R3-03: single-rounding subnormal mean and RMS (no double rounding).
+	mut r303m_a := [math.f64_from_bits(u64(0x0018_0000_0000_0002)), 0.0, 0.0]
+	mut r303_r := [0.0, 0.0, 0.0]
+	mut r303r_a := [math.f64_from_bits(u64(0x0018_0000_0000_0006)), 0.0, 0.0]
+	defer {
+		unsafe {
+			r303m_a.free()
+			r303_r.free()
+			r303r_a.free()
+		}
+	}
+	rep_r303m := compare_slices(r303m_a, r303_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r303m.mean_abs_err) == u64(0x0008_0000_0000_0001)
+	rep_r303r := compare_slices(r303r_a, r303_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r303r.rms_err) == u64(0x000d_db3d_742c_2659)
+
+	// R4-01: order-independence at mean overflow midpoint T_ovf.
+	s900 := math.ldexp(1.0, 900)
+	t750 := math.ldexp(1.0, 750)
+	mut r401_a := [dbl_max, dbl_max, dbl_max, dbl_max]
+	mut r401_r1 := [-2.0 * u971, -s900, t750, s900]
+	mut r401_r2 := [-2.0 * u971, -s900, s900, t750]
+	defer {
+		unsafe {
+			r401_a.free()
+			r401_r1.free()
+			r401_r2.free()
+		}
+	}
+	rep_r401_1 := compare_slices(r401_a, r401_r1, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	rep_r401_2 := compare_slices(r401_a, r401_r2, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r401_1.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+	assert math.f64_bits(rep_r401_2.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	// R4-02: order-independence at RMS overflow midpoint T_ovf^2.
+	h970 := math.ldexp(1.0, 970)
+	k402 := [f64(189812531), -189812531.0, 9700.0, -9700.0, 498.0, -498.0]!
+	mut r402_a := []f64{len: 8, init: dbl_max}
+	mut r402_r1 := []f64{len: 8}
+	mut r402_r2 := []f64{len: 8}
+	mut r402_r0 := []f64{len: 8}
+	r402_r1[0] = t750
+	r402_r0[0] = 0.0
+	for i := 0; i < 6; i++ {
+		v := -(1.0 + k402[i]) * h970
+		r402_r1[1 + i] = v
+		r402_r2[i] = v
+		r402_r0[1 + i] = v
+	}
+	r402_r1[7] = 0.0
+	r402_r2[6] = 0.0
+	r402_r2[7] = t750
+	r402_r0[7] = 0.0
+	defer {
+		unsafe {
+			r402_a.free()
+			r402_r1.free()
+			r402_r2.free()
+			r402_r0.free()
+		}
+	}
+	rep_r402_1 := compare_slices(r402_a, r402_r1, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	rep_r402_2 := compare_slices(r402_a, r402_r2, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	rep_r402_0 := compare_slices(r402_a, r402_r0, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r402_1.rms_err) == u64(0x7fef_ffff_ffff_ffff)
+	assert math.f64_bits(rep_r402_2.rms_err) == u64(0x7fef_ffff_ffff_ffff)
+	assert math.is_inf(rep_r402_0.rms_err, 1)
+
+	// R4-03: extreme exponent span (DBL_MAX vs 2^-100) must not lose residual before subtraction.
+	mut r403_a := [dbl_max, dbl_max]
+	mut r403_r := [-u971, math.ldexp(1.0, -100)]
+	defer {
+		unsafe {
+			r403_a.free()
+			r403_r.free()
+		}
+	}
+	rep_r403 := compare_slices(r403_a, r403_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r403.mean_abs_err) == u64(0x7fef_ffff_ffff_ffff)
+
+	// R4-04: normal-range exact rounding just above 1 + 2^-53 midpoint.
+	mut r404_a := [1.0, 1.0]
+	mut r404_r := [-math.ldexp(1.0, -52), -math.ldexp(1.0, -120)]
+	defer {
+		unsafe {
+			r404_a.free()
+			r404_r.free()
+		}
+	}
+	rep_r404 := compare_slices(r404_a, r404_r, tol, mode, b_act, b_ref) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert math.f64_bits(rep_r404.mean_abs_err) == u64(0x3ff0_0000_0000_0001)
+}
