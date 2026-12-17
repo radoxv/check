@@ -3,7 +3,7 @@ module check
 import base.errors
 import kernels.random
 
-pub const version = '0.3.0'
+pub const version = '0.3.1'
 pub const seed_text_max_len = 49 // e.g. xoshiro256ss_v1:<16-hex>:<16-hex>
 
 pub const err_invalid_config = 40001

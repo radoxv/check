@@ -11,7 +11,7 @@ fn expect_err_code(err IError, expected_code int) {
 }
 
 fn test_seed_basics_and_fail_closed() {
-	assert version == '0.3.0'
+	assert version == '0.3.1'
 	assert seed_text_max_len == 49
 
 	zero := Seed{}

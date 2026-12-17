@@ -15,7 +15,7 @@ anti-vacuous transition tracking, and command-sequence minimization.
 ## Constants & Error Codes (`40000..40099`)
 
 ```v
-pub const version = '0.3.0'
+pub const version = '0.3.1'
 pub const seed_text_max_len = 49 // e.g. xoshiro256ss_v1:<16-hex>:<16-hex>
 pub const max_exhaustive_alphabet_len = 4096
 pub const max_exhaustive_seq_len = 65536

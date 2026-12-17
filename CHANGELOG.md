@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/check` are documented in this file.
 
-## [Unreleased]
-
+## 0.3.1
 - **`check.concurrent` (`concurrent/dpor.v`, `concurrent/stress.v`):**
   - Prevented `u64` wraparound in `explore_dpor`'s defensive `max_sleep_pruned` cap using saturating `u64` multiplication/addition so large `DporConfig.max_schedules` values (e.g. `max_int`) cannot wrap to `0` and trigger spurious `.inconclusive_budget` aborts.
   - Verified `TaskGroup.wait()` `GroupReport` in `run_stress` (`succeeded == worker_count`, `failed == 0`, `canceled == 0`) so a worker returning a `.canceled` error on an active parent context fails closed with `err_stress_failed` instead of returning an incomplete `History`.
