@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/check` are documented in this file.
 
+## [Unreleased]
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
+
 ## 0.3.1
 - **`check.concurrent` (`concurrent/dpor.v`, `concurrent/stress.v`):**
   - Prevented `u64` wraparound in `explore_dpor`'s defensive `max_sleep_pruned` cap using saturating `u64` multiplication/addition so large `DporConfig.max_schedules` values (e.g. `max_int`) cannot wrap to `0` and trigger spurious `.inconclusive_budget` aborts.
